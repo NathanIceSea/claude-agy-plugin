@@ -1,6 +1,7 @@
 {
   "name": "agy",
-  "version": "2.5.1",
-  "description": "Use Google Antigravity from Claude Code — run Gemini, Claude, or GPT-OSS as a second model to review code or delegate tasks.",
-  "author": { "name": "Shuo" }
+  "version": "3.0.0",
+  "description": "Use Google Antigravity (the agy CLI) as a second model in Claude Code: independent plans, reviews, research, delegated edits and session handoff, with read / write / auto permission levels.",
+  "author": { "name": "NathanIceSea" },
+  "license": "MIT"
 }
