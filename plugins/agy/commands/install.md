@@ -1,26 +1,16 @@
 ---
-description: Install the agy (Antigravity/Gemini) CLI if missing, with your consent
+description: Install the agy CLI (Google Antigravity) with the official installer, after asking
 argument-hint: ""
 allowed-tools: Bash(node:*), AskUserQuestion
 ---
 
-Detect agy; if missing, install it after consent. `check-install` NEVER installs;
-`install --yes` actually runs the official installer.
+- First check without installing:
+  `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" install`
+- If agy is already installed, say so and suggest `/agy:setup`.
+- Otherwise use AskUserQuestion once: explain that this downloads and runs Google's official
+  installer (the command printed above), and offer "Install agy" and "Not now".
+- Only if the user agrees, run, with a Bash timeout of 600000 ms:
+  `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" install --yes`
+- Afterwards tell the user to run `agy` once in a terminal to sign in, then `/agy:setup`.
 
-Steps:
-1. Check (safe):
-```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" check-install
-```
-   - `INSTALLED: ...` → ready; suggest `/agy:setup`. STOP.
-   - `NOT_INSTALLED` → step 2.
-2. `AskUserQuestion` once to confirm (explain it downloads + runs Google's official
-   installer: Win `irm https://antigravity.google/cli/install.ps1 | iex`; Unix
-   `curl -fsSL https://antigravity.google/cli/install.sh | bash`).
-3. Only if agreed:
-```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" install --yes
-```
-4. After install: restart if needed, run `agy` once to sign in, then `/agy:setup`.
-
-NEVER run `install --yes` without explicit consent.
+Never run `install --yes` without the user's explicit consent.

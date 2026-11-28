@@ -1,14 +1,13 @@
 ---
-description: Retrieve the stored output of an agy (Antigravity/Gemini) job
-argument-hint: "[job id, or blank for most recent]"
+description: Show the stored answer of an agy job (the newest finished one by default)
+argument-hint: "[job-id]"
 allowed-tools: Bash(node:*)
 ---
 
-Show an agy job's result. If the user gave a job id, verify it matches
-`^\d{8}_\d{6}_\d{4}$` before using it (else refuse — don't pass arbitrary text).
+Raw arguments: $ARGUMENTS
 
-```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" result <validated-id-or-empty>
-```
+Run:
 
-Present output verbatim, attributed to agy/Gemini. If still running, say so + suggest `/agy:status`.
+`node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" result $ARGUMENTS`
+
+A job id looks like `20261128-195112-a3f9`; pass nothing else. Show the output as it is, attributed to agy.

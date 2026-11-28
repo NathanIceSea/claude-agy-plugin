@@ -1,22 +1,22 @@
 ---
-description: Run an adversarial Google Antigravity (Gemini) review of the local git diff (read-only)
-argument-hint: "[focus]"
-allowed-tools: Bash(node:*), Bash(git:*), Write
+description: Have agy (Google Antigravity) challenge your change — design, assumptions, failure scenarios (read-only)
+argument-hint: "[--base <ref>] [--model <m>] [--effort <e>] [--background] [what to challenge]"
+allowed-tools: Bash(node:*), Write
 ---
 
-agy (Gemini) does a ruthless adversarial review of the local git diff. **Always
-read-only** — use `/agy:rescue` to act on findings. The companion gathers the diff
-itself (incl. brand-new untracked files via intent-to-add).
+agy tries to break the local change: it questions the design and its assumptions and
+gives concrete failure scenarios. Same scope as `/agy:review`: uncommitted work by
+default, or the committed changes since `--base <ref>`.
 
-Optional focus:
+Raw arguments:
+
 $ARGUMENTS
 
 Steps:
-1. Focus text → `Write` to UNIQUE temp file `${TMPDIR:-/tmp}/agy_prompt_<unique>.txt`,
-   pipe via stdin; else empty stdin (`< /dev/null`, Windows `< NUL`).
 
-```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" adversarial-review < "$TMPDIR/agy_prompt_<unique>.txt"
-rm -f "$TMPDIR/agy_prompt_<unique>.txt"
-```
-2. Return the review verbatim. Do not fix issues here.
+- Get a fresh input file path:
+  `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" new-input`
+- Write the raw arguments above to that path exactly as given (it may be empty).
+- Run it, with a Bash timeout of 600000 ms:
+  `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" adversarial-review --input "<path>"`
+- Show the review to the user as it is, attributed to agy. Do not fix anything in this command.
