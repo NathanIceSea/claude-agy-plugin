@@ -17,7 +17,8 @@ import { fileURLToPath } from "node:url";
 import { parseArgv, parseDuration, splitInput } from "./lib/args.mjs";
 import { buildPolicy, buildSettings, protectsSensitive, resolveLevel } from "./lib/access.mjs";
 import {
-  MIN_AGY_VERSION, agySync, agyVersion, compareSemver, findAgy, killTree, listModels, runAgy, saveSandboxProbe, sandboxStatus,
+  MIN_AGY_VERSION, agySync, agyVersion, compareSemver, describeDefaultModel, findAgy, killTree, listModels, runAgy, saveSandboxProbe,
+  sandboxStatus,
 } from "./lib/agy.mjs";
 import {
   appendLog, createJob, isActive, jobPaths, latestConversationJob, listAllJobs, listJobs, newJobId, pruneJobs, readJob, updateJob,
@@ -225,7 +226,7 @@ async function executeJob(root, id) {
   appendLog(root, id, `start ${spec.kind} (level ${spec.level}${spec.model ? `, model ${spec.model}` : ""})`);
   const hooks = {
     onEvent: (e) => {
-      if (e.kind === "init") appendLog(root, id, `model ${e.model}`);
+      if (e.kind === "init") appendLog(root, id, `model ${e.model || describeDefaultModel()}`);
       else if (e.kind === "tool") appendLog(root, id, `${e.name} ${e.state}${e.error ? `: ${String(e.error).split("\n")[0].slice(0, 160)}` : ""}`);
       else if (e.kind === "retry") appendLog(root, id, `retry ${e.attempt}: ${e.reason}`);
       else if (e.kind === "result") appendLog(root, id, `result ${e.status}`);
@@ -259,7 +260,7 @@ async function executeJob(root, id) {
       "That interactive session uses your own agy settings; the plugin's access level applied only to this first turn.";
   }
   const footer = renderFooter({
-    model: r.init?.model || spec.model, level: spec.level, conversationId: r.conversationId || convId, jobId: id,
+    model: r.init?.model || spec.model || describeDefaultModel(), level: spec.level, conversationId: r.conversationId || convId, jobId: id,
     denied, changes, continued, timedOut: r.timedOut, status, notes,
   });
   const text = `${body}\n\n${footer}`.trim();

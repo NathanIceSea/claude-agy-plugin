@@ -53,7 +53,8 @@ const conv = conversation || "11111111-2222-3333-4444-555555555555";
 const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
 const result = (r) => emit({ event: "result", result: { conversation_id: conv, status: "SUCCESS", response: "", duration_seconds: 1, num_turns: 1, ...r } });
 
-emit({ event: "init", conversation_id: conv, init: { model: get("--model") || "gemini-4-hydrogen-medium", cwd: process.cwd(), tools: [], permission_mode: settings?.toolPermission || "request-review" } });
+// Like the real agy, init carries a model only when --model was given.
+emit({ event: "init", conversation_id: conv, init: { ...(get("--model") ? { model: get("--model") } : {}), cwd: process.cwd(), tools: [], permission_mode: settings?.toolPermission || "request-review" } });
 emit({ event: "step_update", step_update: { conversation_id: conv, step_index: 1, state: "DONE", step_type: "tool", tool_info: { name: "read_file", parameters: { Path: "x" } } } });
 
 const finish = () => {

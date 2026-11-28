@@ -6,7 +6,7 @@
   "type": "module",
   "engines": { "node": ">=18.18" },
   "scripts": {
-    "test": "node --test",
+    "test": "node tests/run-tests.mjs",
     "smoke": "node tests/smoke/agy-smoke.mjs"
   },
   "license": "MIT"

@@ -1,7 +1,7 @@
 // Running the agy CLI: locating the binary, the version check, `agy models`, and one
 // headless run as a plain subprocess with stream-json output.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir, release } from "node:os";
 import { join } from "node:path";
 import { IS_WIN, readState, writeState } from "./paths.mjs";
@@ -50,6 +50,23 @@ export function compareSemver(a, b) {
     if (d) return d;
   }
   return 0;
+}
+
+/** agy's own settings file (read only; AGY_SETTINGS overrides the location for tests). */
+export function agyUserSettingsFile() {
+  return process.env.AGY_SETTINGS || join(homedir(), ".gemini", "antigravity-cli", "settings.json");
+}
+
+/**
+ * How to name the model of a run that did not pass --model: agy does not report it in
+ * that case, so show the user's default from agy's settings when one is set.
+ */
+export function describeDefaultModel() {
+  try {
+    const s = JSON.parse(readFileSync(agyUserSettingsFile(), "utf8"));
+    if (typeof s.model === "string" && s.model.trim()) return `agy default (${s.model.trim()})`;
+  } catch {}
+  return "agy default";
 }
 
 /** Size + mtime of the binary: changes whenever agy updates itself. */

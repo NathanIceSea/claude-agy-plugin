@@ -45,6 +45,19 @@ test("rescue defaults to write, --read and --auto change the level, aliases reso
   assert.equal(au.args[au.args.indexOf("--effort") + 1], "xhigh");
 });
 
+test("without --model the footer names agy's default, from agy's settings when set", async () => {
+  const repo = makeRepo({ "a.js": "1\n" });
+  const settings = join(tempDir(), "settings.json");
+  writeFileSync(settings, JSON.stringify({ model: "Gemini 4 Hydrogen (Low)" }));
+  const withSetting = fakeEnv({ AGY_SETTINGS: settings });
+  const a = await runCompanion(["ask", "--input", inputFile(tempDir(), "hi")], { cwd: repo, env: withSetting.env });
+  assert.match(a.stdout, /\[agy\] model agy default \(Gemini 4 Hydrogen \(Low\)\) · level read/);
+  const without = fakeEnv({ AGY_SETTINGS: join(tempDir(), "missing.json") });
+  const b = await runCompanion(["ask", "--input", inputFile(tempDir(), "hi")], { cwd: repo, env: without.env });
+  assert.match(b.stdout, /\[agy\] model agy default · level read/);
+  assert.ok(!runs(without.log)[0].args.includes("--model"));
+});
+
 test("auto is refused without a sandbox; read then denies all commands", async () => {
   const repo = makeRepo({ "a.js": "1\n" });
   const { env, log } = fakeEnv({ AGY_CC_SANDBOX: "0" });
