@@ -1,7 +1,7 @@
 {
   "name": "agy",
   "version": "3.0.0",
-  "description": "Use Google Antigravity (the agy CLI) as a second model in Claude Code: independent plans, reviews, research, delegated edits and session handoff, with read / write / auto permission levels.",
+  "description": "Use Google Antigravity (the agy CLI) as a second model in Claude Code: independent plans, reviews, research, delegated edits and session handoff, with read, write and auto access levels.",
   "author": { "name": "NathanIceSea" },
   "license": "MIT"
 }

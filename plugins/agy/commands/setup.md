@@ -1,17 +1,20 @@
 ---
-description: Check agy (Google Antigravity) — install, version, sign-in, sandbox — for this plugin
+description: Check agy (Google Antigravity) for this plugin: install, version, sign-in, sandbox
 argument-hint: "[--probe]"
-allowed-tools: Bash(node:*)
+allowed-tools: Bash(node:*), Write
 ---
 
-Raw arguments: $ARGUMENTS
+Raw arguments:
 
-Run, with a Bash timeout of 300000 ms:
+$ARGUMENTS
 
-`node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" setup $ARGUMENTS`
+Steps:
 
-`--probe` checks the terminal sandbox with one real agy run (it uses a little quota) and
-remembers the result.
+- Get a fresh input file path: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" new-input`
+- Write the raw arguments above to that path exactly as given (it may be empty).
+- Run it, with a Bash timeout of 300000 ms: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" setup --input "<path>"`
+
+`--probe` checks the terminal sandbox with one real agy run (it uses a little quota) and remembers the result.
 
 Report the result and, for anything failing, the fix:
 

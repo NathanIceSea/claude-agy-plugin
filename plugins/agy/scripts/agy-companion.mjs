@@ -1,45 +1,52 @@
 #!/usr/bin/env node
-// agy companion — the runtime behind the /agy:* slash commands.
+// agy companion: the runtime behind the /agy:* slash commands.
 //
 //   run commands   ask | plan | research | review | adversarial-review | rescue | transfer
 //   jobs           status | result | cancel
+//   conversations  conversations [list|show|clean|release] | cleanup
 //   models         models | model
-//   maintenance    setup | install | update | cleanup | new-input | help
+//   maintenance    setup | install | update | new-input | help
 //
-// Run commands take `--input <file>`: a file holding the user's raw arguments (leading
-// --flags, then the request text). The file is read and deleted.
+// Every command takes `--input <file>`: a file holding the user's raw arguments. The file
+// is read and deleted; its contents never pass through a shell command line.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { parseArgv, parseDuration, splitInput } from "./lib/args.mjs";
+import { ArgError, SPECS, parseArgv, parseDuration, parseSeconds, parseWithSpec, splitInput, tokenize } from "./lib/args.mjs";
 import { buildPolicy, buildSettings, protectsSensitive, resolveLevel } from "./lib/access.mjs";
 import {
-  MIN_AGY_VERSION, agySync, agyVersion, compareSemver, describeDefaultModel, findAgy, killTree, listModels, runAgy, saveSandboxProbe,
-  sandboxStatus,
+  MIN_AGY_VERSION, MIN_ATTEMPT_SEC, agySync, agyVersion, compareSemver, currentAgyModel, findAgy, listAgyConversations,
+  listModels, runAgy, saveSandboxProbe, sandboxStatus,
 } from "./lib/agy.mjs";
 import {
-  appendLog, createJob, isActive, jobPaths, latestConversationJob, listAllJobs, listJobs, newJobId, pruneJobs, readJob, updateJob,
-  JOB_ID_RE,
+  JOB_ID_RE, appendLog, assertJobId, beat, cancelRequested, claimJob, createJob, finishJob, isActive, jobPaths,
+  latestConversationJob, listAllJobs, listJobs, markConversationsDeleted, pruneJobs, readJob, reconcile,
+  requestCancel, reserveJobId, HEARTBEAT_MS,
 } from "./lib/jobs.mjs";
-import { aliasesFor, clearModelCache, needsModelList, resolveModel } from "./lib/models.mjs";
-import { IS_WIN, dataDir, readConfig, readJson, workspaceRoot, writeConfig, writeJson } from "./lib/paths.mjs";
-import { ROLES, composeFollowUp, composePrompt, continuationRequest } from "./lib/prompts.mjs";
+import * as ledger from "./lib/ledger.mjs";
+import { aliasesFor, clearModelCache, modelEffortLabel, needsModelList, resolveModel } from "./lib/models.mjs";
+import { IS_WIN, canonicalPath, dataDir, envWithSanitizedPath, findCurl, findInstallShell, inspectGitPaths, readConfig, readJson, workspaceRoot, writeConfig, writeJson } from "./lib/paths.mjs";
+import { ROLES, composeFollowUp, composePrompt, continuationRequest, labelLine } from "./lib/prompts.mjs";
 import { renderFooter, renderReview, structuredFrom } from "./lib/render.mjs";
-import { describeSensitive, scanSensitive, sensitiveRules } from "./lib/sensitive.mjs";
-import { copyTranscript, findLatestTranscript, validateSource } from "./lib/transcript.mjs";
-import { collectReviewDiff, diffSnapshots, snapshot } from "./lib/workspace.mjs";
+import { invalidRulePathReason, isValidRulePath, makePathMatcher, patternsText, scanSensitive, sensitiveRules } from "./lib/sensitive.mjs";
+import { copyTranscript, currentClaudeSession, pickTranscript } from "./lib/transcript.mjs";
+import { changeSummary, collectReviewDiff, diffSnapshots, isSecretEntry, snapshot } from "./lib/workspace.mjs";
 
+const START = Date.now();
 const SELF = fileURLToPath(import.meta.url);
 const REVIEW_SCHEMA = join(dirname(SELF), "schemas", "review.schema.json");
 const RUN_KINDS = ["ask", "plan", "research", "review", "adversarial-review", "rescue", "transfer"];
 const DEFAULT_LEVEL = { ask: "read", plan: "read", research: "read", review: "read", "adversarial-review": "read", rescue: "write", transfer: "read" };
-/** Foreground runs stay under Claude Code's 10-minute limit for one command. */
-const FOREGROUND_TIMEOUT_SEC = 540;
-const BACKGROUND_TIMEOUT_SEC = 3600;
+/** A foreground command must finish inside Claude Code's 10-minute limit, counted from start. */
+const FOREGROUND_BUDGET_SEC = 540;
+const BACKGROUND_DEFAULT_SEC = 3600;
+const BACKGROUND_MAX_SEC = 6 * 3600;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Footer reminder once this many tracked conversations are older than a week. */
+const CLEANUP_NUDGE_COUNT = 50;
 
 const out = (s = "") => process.stdout.write(s.endsWith("\n") ? s : s + "\n");
 
@@ -51,160 +58,289 @@ function requireAgy() {
   return exe;
 }
 
-/** Read --input (then delete it) and merge its leading flags with the command-line flags. */
-function readInput(flags, positionals) {
-  let fileFlags = {};
-  let text = positionals.join(" ");
-  if (flags.input) {
-    const file = resolve(flags.input);
-    let raw = "";
-    try { raw = readFileSync(file, "utf8"); } catch (e) { throw new UserError(`Cannot read input file ${file}: ${e.message}`); }
-    try { unlinkSync(file); } catch {}
-    const split = splitInput(raw);
-    fileFlags = split.flags;
-    text = [split.text, text].filter(Boolean).join("\n");
-  }
-  const merged = { ...fileFlags, ...flags };
-  delete merged.input;
-  return { flags: merged, text: text.trim() };
+function readInputFile(transport) {
+  if (!transport.input) return "";
+  const file = resolve(transport.input);
+  let raw;
+  try { raw = readFileSync(file, "utf8"); } catch (e) { throw new UserError(`Cannot read input file ${file}: ${e.message}`); }
+  try { unlinkSync(file); } catch {}
+  return raw;
 }
 
-function resolveConversation(root, flags) {
+/** Run commands: leading flags (argv, then the input file) and the request text. */
+function readRunInput(sub, transport, tokens) {
+  const spec = SPECS[sub];
+  const fromArgv = parseWithSpec(tokens, spec, { stopAtText: true });
+  const fromFile = splitInput(readInputFile(transport), spec);
+  const flags = { ...fromFile.flags, ...fromArgv.flags };
+  const levels = ["read", "write", "auto"].filter((l) => flags[l]);
+  if (levels.length > 1) throw new ArgError(`Choose one access level, not ${levels.map((l) => `--${l}`).join(" and ")}.`);
+  const text = [fromFile.text, fromArgv.rest.join(" ")].filter(Boolean).join("\n").trim();
+  return { flags, text };
+}
+
+/** Admin commands: every token (argv and input file) must be a known flag or positional. */
+function readAdminInput(sub, transport, tokens) {
+  const all = [...tokens, ...tokenize(readInputFile(transport))];
+  return parseWithSpec(all, SPECS[sub]);
+}
+
+function resolveConversation(root, flags, claudeSession) {
   if (!flags.resume) return { conversation: null, previous: null };
   if (typeof flags.resume === "string") {
-    if (UUID_RE.test(flags.resume)) return { conversation: flags.resume, previous: listJobs(root).find((j) => j.conversationId === flags.resume) || null };
-    if (JOB_ID_RE.test(flags.resume)) {
-      const job = readJob(root, flags.resume);
-      if (!job || !job.conversationId) throw new UserError(`Job ${flags.resume} has no agy conversation to resume.`);
-      return { conversation: job.conversationId, previous: job };
+    if (UUID_RE.test(flags.resume)) {
+      const id = flags.resume.toLowerCase();
+      return { conversation: id, previous: listJobs(root).find((j) => j.conversationId === id) || null };
     }
-    throw new UserError(`--resume expects a conversation id or a job id, got "${flags.resume}".`);
+    const job = readJob(root, flags.resume);
+    if (!job || !job.conversationId) throw new UserError(`Job ${flags.resume} has no agy conversation to resume.`);
+    if (job.conversationDeleted) throw new UserError(`The conversation of job ${flags.resume} was deleted.`);
+    return { conversation: job.conversationId, previous: job };
   }
-  const job = latestConversationJob(root);
+  // A bare --resume stays inside the current Claude Code session when it is known.
+  const job = latestConversationJob(root, { claudeSession, exclude: (j) => j.kind === "transfer" });
+  if (!job && claudeSession) {
+    throw new UserError("This Claude Code session has no earlier agy conversation to resume. Run without --resume, or find a conversation from another session with /agy:conversations --workspace and pass --resume <id>.");
+  }
   if (!job) throw new UserError("There is no earlier agy conversation in this workspace to resume. Run without --resume.");
   return { conversation: job.conversationId, previous: job };
 }
 
-function resolveModelFor(exe, flags, notes) {
+function resolveWorkspaceRoot(cwd, opts) {
+  try { return workspaceRoot(cwd, opts); } catch (e) { throw new UserError(e.message); }
+}
+
+function resolveModelFor(exe, flags, notes, deadline = null) {
   const cfg = readConfig();
   const input = flags.model || cfg.defaultModel || null;
   const effort = flags.effort || (!flags.model ? cfg.defaultEffort : null) || null;
   let models = [];
   if (needsModelList(input, effort)) {
-    const list = listModels(exe);
+    const list = listModels(exe, { timeoutMs: 60000, deadline });
+    if (deadline && Date.now() >= deadline) throw new UserError("Ran out of time while reading agy's model list; agy was not started. Try again, or add --background.");
     models = list.models;
-    if (list.stale) notes.push("model list is stale (agy models failed); using the cached list");
+    if (list.stale) notes.push("the model list is stale (agy models failed); using the cached list");
   }
-  try {
-    return resolveModel(input, models, effort);
-  } catch (e) {
-    throw new UserError(e.message);
-  }
+  try { return resolveModel(input, models, effort); } catch (e) { throw new UserError(e.message); }
 }
 
-/** Build everything a run needs and record it as a job. Returns { root, id, spec }. */
-function prepareRun(kind, cwd, rawFlags, positionals) {
+/** transfer runs in the background unless --foreground is given; other commands only with --background. */
+function runsInBackground(kind, flags) {
+  return kind === "transfer" ? !flags.foreground : Boolean(flags.background);
+}
+
+function timeoutFor(flags, background) {
+  if (!flags.timeout) return background ? BACKGROUND_DEFAULT_SEC : FOREGROUND_BUDGET_SEC;
+  const s = parseSeconds(flags.timeout);
+  if (s < MIN_ATTEMPT_SEC) throw new UserError(`--timeout must be at least ${MIN_ATTEMPT_SEC} s.`);
+  if (!background && s > FOREGROUND_BUDGET_SEC) throw new UserError(`A foreground run can take at most ${FOREGROUND_BUDGET_SEC} s (Claude Code stops a command after 10 minutes). Run it in the background for longer work.`);
+  if (s > BACKGROUND_MAX_SEC) throw new UserError(`--timeout can be at most ${BACKGROUND_MAX_SEC} s.`);
+  return s;
+}
+
+function reviewMaterial(root, flags, sandbox, cfgSensitive, protect, deadline) {
+  let summary;
+  try { summary = changeSummary(root, { base: flags.base || null, deadline }); } catch (e) { throw new UserError(e.message); }
+  if (!summary.files.length) throw new UserError(flags.base ? `Nothing to review: no committed changes since ${flags.base}.` : "Nothing to review: no uncommitted changes. Use --base <ref> to review a branch.");
+  const isSecret = protect ? makePathMatcher(cfgSensitive) : () => false;
+  const visible = summary.files.filter((f) => !isSecretEntry(f, isSecret));
+  const omittedSecrets = summary.files.length - visible.length;
+  const list = visible.slice(0, 200).map((f) => `  ${f.status.padEnd(2)} ${f.path}`).join("\n") +
+    (visible.length > 200 ? `\n  … and ${visible.length - 200} more` : "");
+  const head = `Scope: ${summary.label}\nChanged files (git status codes):\n${list || "  (none outside blocked secret paths)"}`;
+  if (sandbox) {
+    const how = summary.range
+      ? `Inspect the change yourself with read-only git commands, e.g. \`git diff --stat ${summary.range}\` and \`git diff ${summary.range} -- <file>\`, and read the files as needed.`
+      : "Inspect the change yourself with read-only git commands: `git diff --cached` (staged) and `git diff` (unstaged); read untracked (??) files directly. Read surrounding code as needed.";
+    return { material: [{ title: "Change under review", body: `${head}\n\n${how}` }], label: summary.label, omittedSecrets };
+  }
+  let d;
+  try { d = collectReviewDiff(root, summary, { isSecret, deadline }); } catch (e) { throw new UserError(e.message); }
+  const notes = [];
+  if (omittedSecrets) notes.push(`(${omittedSecrets} secret path(s) omitted)`);
+  if (d.skipped.length) notes.push(`Not included: ${d.skipped.join(", ")}`);
+  if (d.truncated) notes.push("The diff was truncated; read the files for the rest.");
+  return { material: [{ title: "Change under review", body: `${head}${notes.length ? `\n${notes.join("\n")}` : ""}\n\n\`\`\`diff\n${d.diff}\n\`\`\`` }], label: summary.label, omittedSecrets };
+}
+
+/** Build everything a run needs and record it as a job. Returns { root, id, background }. */
+function prepareRun(kind, cwd, flags, text) {
   const exe = requireAgy();
-  const root = workspaceRoot(cwd);
-  const { flags, text } = readInput(rawFlags, positionals);
+  const claudeSession = currentClaudeSession();
   const notes = [];
 
-  const version = agyVersion(exe);
+  const level = resolveLevel(flags, DEFAULT_LEVEL[kind]);
+  if (flags["allow-unprotected-git"] && level !== "write") {
+    throw new ArgError("--allow-unprotected-git only applies to the write level.");
+  }
+  const background = runsInBackground(kind, flags);
+  const timeoutSec = timeoutFor(flags, background);
+  const deadline = background ? null : START + timeoutSec * 1000;
+  const checkDeadline = () => {
+    if (deadline && Date.now() >= deadline) throw new UserError("Ran out of time while preparing the run (workspace, agy version and secret-file checks); agy was not started. Try again, or add --background.");
+  };
+
+  checkDeadline();
+  const root = resolveWorkspaceRoot(cwd, { timeout: 15000, deadline });
+  checkDeadline();
+
+  const version = agyVersion(exe, { timeoutMs: 20000, deadline });
+  checkDeadline();
   if (version && compareSemver(version, MIN_AGY_VERSION) < 0) notes.push(`agy ${version} is older than ${MIN_AGY_VERSION}; run /agy:update`);
 
-  const level = kind === "transfer" ? "read" : resolveLevel(flags, DEFAULT_LEVEL[kind]);
-  const sandbox = sandboxStatus();
+  const sandbox = sandboxStatus(exe);
   if (!sandbox.available && level !== "auto") notes.push(`terminal sandbox not available (${sandbox.method}: ${sandbox.detail}); commands are disabled for this run`);
 
   const cfg = readConfig();
-  let sensitive = null;
+  const protect = protectsSensitive(level, flags);
   let rules = [];
-  if (protectsSensitive(level, flags)) {
-    const scan = scanSensitive(root, cfg.sensitive || {});
-    const conv = sensitiveRules(scan);
-    rules = conv.rules;
-    sensitive = describeSensitive(scan, root);
-    if (conv.skipped.length) notes.push(`could not protect ${conv.skipped.length} secret path(s) with glob characters in their names: ${conv.skipped.slice(0, 3).join(", ")}`);
+  let patterns = null;
+  if (protect) {
+    checkDeadline();
+    let scan;
+    try { scan = scanSensitive(root, cfg.sensitive || {}, { deadline }); } catch (e) { throw new UserError(e.message); }
+    rules = sensitiveRules(scan).rules;
+    patterns = patternsText(cfg.sensitive || {});
+    if (scan.truncated) {
+      const why = scan.depthTruncated && scan.entryTruncated ? "depth and entry limits"
+        : scan.depthTruncated ? "depth limit" : "entry limit";
+      notes.push(`the secret-file scan stopped at its ${why}; deeper secret files may not be blocked`);
+    }
+  }
+  let gitDirRules = [];
+  let gitProtected = true;
+  if (level === "write") {
+    checkDeadline();
+    const g = inspectGitPaths(root, { timeout: 15000, deadline });
+    checkDeadline();
+    const unprotected = [];
+    const retryHint = "Ask the user whether to continue without .git write protection. If they agree, create a fresh input file with `new-input`, write `--allow-unprotected-git` plus the original arguments/brief, and re-run (or use `--auto`).";
+    if (g.error) {
+      gitProtected = false;
+      if (!flags["allow-unprotected-git"]) {
+        throw new UserError(`WARNING: could not resolve git metadata directories (${g.error}), so .git write protection cannot be established.\n${retryHint}`);
+      }
+      notes.push(`WARNING: running without .git write protection (user confirmed; git lookup failed: ${g.error})`);
+    } else if (g.isRepo) {
+      for (const d of g.paths) {
+        if (isValidRulePath(d)) gitDirRules.push(`write_file(${d})`);
+        else unprotected.push(d);
+      }
+      if (unprotected.length) {
+        gitProtected = false;
+        if (!flags["allow-unprotected-git"]) {
+          throw new UserError(`WARNING: cannot write-protect the git path(s) because agy rejects paths with ${invalidRulePathReason(unprotected)}.\n${retryHint}`);
+        }
+        notes.push("WARNING: running without .git write protection (user confirmed)");
+      }
+    }
   }
 
   let settings;
-  try { settings = buildSettings({ level, root, sandbox: sandbox.available, sensitiveRules: rules }); } catch (e) { throw new UserError(e.message); }
-  const { conversation, previous } = resolveConversation(root, flags);
-  const policy = buildPolicy({ level, root, sandbox: sandbox.available, sensitive, replaces: Boolean(previous && previous.level && previous.level !== level) });
-  const model = resolveModelFor(exe, flags, notes);
+  try { settings = buildSettings({ level, sandbox: sandbox.available, sensitiveRules: rules, gitDirRules }); } catch (e) { throw new UserError(e.message); }
+  const { conversation, previous } = resolveConversation(root, flags, claudeSession);
+  const policy = buildPolicy({ level, root, sandbox: sandbox.available, sensitivePatterns: patterns, replaces: Boolean(previous && previous.level && previous.level !== level), gitProtected });
+  checkDeadline();
+  const model = resolveModelFor(exe, flags, notes, deadline);
+  const modelEffort = modelEffortLabel({ model: model.model, effort: model.effort, agyModel: model.model ? null : currentAgyModel() });
+  checkDeadline();
 
-  const id = newJobId();
-  const paths = jobPaths(root, id);
+  let id = null;
+  let paths = null;
+  let reservedDir = null;
+  const ensureReserved = () => {
+    if (!id) {
+      id = reserveJobId(root);
+      paths = jobPaths(root, id);
+      reservedDir = paths.dir;
+    }
+    return paths;
+  };
   let material = [];
   let request = text;
   let addDirs = [];
   let jsonSchemaPath = null;
   let preview = text;
 
-  if (kind === "review" || kind === "adversarial-review") {
-    let change;
-    try { change = collectReviewDiff(root, { base: flags.base || null, sensitiveCfg: cfg.sensitive || {} }); } catch (e) { throw new UserError(e.message); }
-    if (!change.diff) throw new UserError(flags.base ? `Nothing to review: no committed changes since ${flags.base}.` : "Nothing to review: no uncommitted changes. Use --base <ref> to review a branch.");
-    const head = [`Scope: ${change.label}`, `Files: ${change.files.join(", ") || "(none listed)"}`];
-    if (change.skipped.length) head.push(`Not included: ${change.skipped.join(", ")}`);
-    if (change.truncated) head.push("The diff was truncated; read the files for the rest.");
-    material = [{ title: "Change under review", body: `${head.join("\n")}\n\n\`\`\`diff\n${change.diff}\n\`\`\`` }];
-    request = text ? `Review the change above. Focus on: ${text}` : "Review the change above.";
-    jsonSchemaPath = REVIEW_SCHEMA;
-    preview = `${change.label}${text ? ` — ${text}` : ""}`;
-  } else if (kind === "plan") {
-    if (!text) throw new UserError("plan needs a problem brief.");
-    material = [{ title: "Problem brief", body: text }];
-    request = "Write your independent plan for the task in the brief.";
-  } else if (kind === "transfer") {
-    if (!text) throw new UserError("transfer needs a handoff brief.");
-    let src;
-    try { src = flags.source ? validateSource(flags.source) : findLatestTranscript([cwd, root]); } catch (e) { throw new UserError(e.message); }
-    if (!src) throw new UserError("Could not find this project's Claude Code session transcript. Pass it with --source <path to .jsonl>.");
-    const dest = copyTranscript(src, paths.transcriptDir);
-    addDirs = [paths.transcriptDir];
-    material = [{ title: "Handoff brief", body: text },
-      { title: "Session transcript", body: `Full Claude Code session transcript (a copy, JSONL): ${dest}` }];
-    request = "Read the brief (and the transcript where you need details). Reply with the goal, the current state, the decisions already made and the next steps you propose. Do not start the work yet.";
-  } else if (!text) {
-    throw new UserError(`${kind} needs a request.`);
-  }
+  try {
+    if (kind === "review" || kind === "adversarial-review") {
+      checkDeadline();
+      const r = reviewMaterial(root, flags, sandbox.available, cfg.sensitive || {}, protect, deadline);
+      material = r.material;
+      request = text ? `Review the change above. Focus on: ${text}` : "Review the change above.";
+      jsonSchemaPath = REVIEW_SCHEMA;
+      preview = `${r.label}${text ? `: ${text}` : ""}`;
+      if (r.omittedSecrets && sandbox.available) {
+        notes.push(`${r.omittedSecrets} secret path(s) in the review scope were omitted from the overview`);
+      }
+    } else if (kind === "plan") {
+      if (!text && !conversation) throw new UserError("plan needs a problem brief.");
+      material = [{ title: "Problem brief", body: text }];
+      request = "Write your independent plan for the task in the brief.";
+    } else if (kind === "transfer") {
+      if (!text) throw new UserError("transfer needs a handoff brief.");
+      let pick;
+      try { pick = pickTranscript({ source: flags.source || null, dirs: [cwd, root] }); } catch (e) { throw new UserError(e.message); }
+      checkDeadline();
+      ensureReserved();
+      const dest = canonicalPath(copyTranscript(pick.path, paths.transcriptDir));
+      const transcriptDir = canonicalPath(paths.transcriptDir);
+      addDirs = [transcriptDir];
+      material = [{ title: "Handoff brief", body: text },
+        { title: "Session transcript", body: `Full Claude Code session transcript (a copy of ${pick.how}, JSONL): ${dest}` }];
+      request = "Read the brief (and the transcript where you need details). Reply with the goal, the current state, the decisions already made and the next steps you propose. Do not start the work yet.";
+    } else if (!text) {
+      throw new UserError(`${kind} needs a request.`);
+    }
 
-  // A follow-up turn carries the policy and the user's message. Reviews also resend the
-  // current diff, since re-reviewing after fixes is the usual reason to resume one.
-  let prompt;
-  if (conversation) {
-    const isReview = kind === "review" || kind === "adversarial-review";
-    if (!isReview && !text) throw new UserError("--resume needs a follow-up message.");
-    const body = isReview ? [material.map((m) => `## ${m.title}\n${m.body}`).join("\n\n"), request].join("\n\n") : text;
-    prompt = composeFollowUp({ policy, request: body });
-  } else {
-    prompt = composePrompt({ policy, role: ROLES[kind], material, request });
-  }
-  const background = Boolean(flags.background);
-  const timeoutSec = flags.timeout ? Math.max(30, Number(flags.timeout) || 0) : (background ? BACKGROUND_TIMEOUT_SEC : FOREGROUND_TIMEOUT_SEC);
+    // A follow-up carries the policy and the user's message; reviews also resend their
+    // current scope, since re-reviewing after fixes is the usual reason to resume one.
+    let prompt;
+    if (conversation) {
+      const isReview = kind === "review" || kind === "adversarial-review";
+      if (!isReview && !text) throw new UserError("--resume needs a follow-up message.");
+      const body = isReview ? [material.map((m) => `## ${m.title}\n${m.body}`).join("\n\n"), request].join("\n\n") : text;
+      // Include the command's role when switching commands or resuming an external conversation whose previous kind is unknown.
+      const role = (!previous || previous.kind !== kind) ? ROLES[kind] : null;
+      prompt = composeFollowUp({ policy, role, request: body });
+    } else {
+      prompt = composePrompt({ label: labelLine(kind, preview), policy, role: ROLES[kind], material, request });
+    }
 
-  createJob(root, {
-    id, kind, level, status: "queued", background,
-    requestedModel: flags.model || null, model: model.model, effort: model.effort,
-    resumedFrom: previous ? previous.id : null, conversationId: conversation,
-    preview: String(preview).replace(/\s+/g, " ").slice(0, 120),
-  });
-  writeJson(paths.settings, settings);
-  writeJson(paths.spec, {
-    exe, kind, level, root, prompt, policy, model: model.model, effort: model.effort, conversation, addDirs, timeoutSec,
-    jsonSchemaPath, notes, transcriptDir: kind === "transfer" ? paths.transcriptDir : null,
-  });
-  pruneJobs(root);
-  return { root, id, background };
+    checkDeadline();
+    ensureReserved();
+    writeJson(paths.settings, settings);
+    writeJson(paths.spec, {
+      exe, kind, level, root, prompt, policy, model: model.model, effort: model.effort, modelEffort, conversation, addDirs, timeoutSec,
+      deadline: background ? null : START + timeoutSec * 1000, jsonSchemaPath, notes, claudeSession, preview,
+      transcriptDir: kind === "transfer" ? canonicalPath(paths.transcriptDir) : null,
+    });
+    checkDeadline();
+    createJob(root, {
+      id, kind, level, background, claudeSession,
+      requestedModel: flags.model || null, model: model.model, effort: model.effort, modelEffort,
+      resumedFrom: previous ? previous.id : null, conversationId: conversation,
+      preview: String(preview).replace(/\s+/g, " ").slice(0, 120),
+    });
+    reservedDir = null;
+    pruneJobs(root);
+    return { root, id, background, start: `${kind} · ${modelEffort} · level ${level}` };
+  } catch (e) {
+    if (reservedDir) { try { rmSync(reservedDir, { recursive: true, force: true }); } catch {} }
+    throw e;
+  }
 }
 
 function answerFrom(kind, r) {
+  if (r.cancelled) return "The run was cancelled.";
+  if (r.notStarted) return "agy was not started: no time was left before the deadline.";
   if (r.spawnError) return `agy could not be started: ${r.spawnError}`;
   const res = r.result;
   if (!res) {
+    const partial = String(r.text || "").trim();
     const tail = (r.stderr || "").trim().split(/\r?\n/).slice(-8).join("\n");
-    return `agy finished without a result (exit ${r.exitCode}).${tail ? `\n\n${tail}` : ""}`;
+    const why = r.timedOut ? "agy hit its time limit before finishing" : `agy finished without a result (exit ${r.exitCode})`;
+    return `${why}.${partial ? `\n\nPartial answer:\n\n${partial}` : ""}${tail ? `\n\n${tail}` : ""}`;
   }
   if (res.status !== "SUCCESS") return `agy reported ${res.status}${res.error ? `: ${res.error}` : ""}`;
   if (kind === "review" || kind === "adversarial-review") {
@@ -212,105 +348,135 @@ function answerFrom(kind, r) {
     if (md) return md;
   }
   const text = String(res.response || r.text || "").trim();
-  if (text) return text;
+  if (text) return r.timedOut ? `${text}\n\n(agy hit its time limit; the answer may be incomplete)` : text;
   const tail = (r.stderr || "").trim().split(/\r?\n/).slice(-4).join("\n");
   return `agy returned no answer.${tail ? `\n\n${tail}` : ""}`;
 }
 
-/** Execute a prepared job (in this process, or in a background worker). Returns the output text. */
+/** Execute a prepared job in this process (foreground, or as the background worker). */
 async function executeJob(root, id) {
   const paths = jobPaths(root, id);
   const spec = readJson(paths.spec, null);
   if (!spec) throw new UserError(`Job ${id} has no run spec.`);
-  updateJob(root, id, { status: "running", startedAt: new Date().toISOString(), workerPid: process.pid });
-  appendLog(root, id, `start ${spec.kind} (level ${spec.level}${spec.model ? `, model ${spec.model}` : ""})`);
-  const hooks = {
-    onEvent: (e) => {
-      if (e.kind === "init") appendLog(root, id, `model ${e.model || describeDefaultModel()}`);
-      else if (e.kind === "tool") appendLog(root, id, `${e.name} ${e.state}${e.error ? `: ${String(e.error).split("\n")[0].slice(0, 160)}` : ""}`);
-      else if (e.kind === "retry") appendLog(root, id, `retry ${e.attempt}: ${e.reason}`);
-      else if (e.kind === "result") appendLog(root, id, `result ${e.status}`);
-    },
-    onSpawn: (pid) => updateJob(root, id, { agyPid: pid }),
-  };
-  const before = snapshot(root);
-  const base = { cwd: root, settingsPath: paths.settings, model: spec.model, effort: spec.effort, addDirs: spec.addDirs,
-    timeoutSec: spec.timeoutSec, jsonSchemaPath: spec.jsonSchemaPath };
-  let r = await runAgy(spec.exe, { ...base, prompt: spec.prompt, conversation: spec.conversation }, hooks);
-  let denied = [...(r.result?.denied_actions || [])];
-  let continued = false;
-  const empty = r.result && r.result.status === "SUCCESS" && !String(r.result.response || "").trim();
-  const convId = r.conversationId || spec.conversation;
-  if (empty && denied.length && convId && !r.timedOut) {
-    appendLog(root, id, "agy stopped after a blocked tool call; resuming once");
-    const prompt = composeFollowUp({ policy: spec.policy, request: continuationRequest(denied) });
-    const r2 = await runAgy(spec.exe, { ...base, jsonSchemaPath: null, prompt, conversation: convId }, hooks);
-    denied = [...denied, ...(r2.result?.denied_actions || [])];
-    continued = true;
-    if (r2.result) r = { ...r2, init: r2.init || r.init, conversationId: r2.conversationId || convId };
+  const nonce = `${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+  if (!claimJob(root, id, { pid: process.pid, nonce })) {
+    const cur = readJob(root, id);
+    return { text: `Job ${id} was not started (it is ${cur ? cur.status : "missing"}).`, ok: false };
   }
-  const changes = diffSnapshots(before, snapshot(root)) || [];
-  const status = r.result?.status || (r.spawnError ? "SPAWN_ERROR" : "NO_RESULT");
-  const ok = status === "SUCCESS" && !r.timedOut;
-  const notes = [...(spec.notes || [])];
-  let body = answerFrom(spec.kind, r);
-  if (spec.kind === "transfer" && ok && (r.conversationId || convId)) {
-    const cid = r.conversationId || convId;
-    body += `\n\n---\nContinue with agy in a terminal, from ${root}:\n\n    agy --conversation ${cid} --add-dir "${spec.transcriptDir}"\n\n` +
-      "That interactive session uses your own agy settings; the plugin's access level applied only to this first turn.";
+  // claimJob recorded the first heartbeat inside its lock.
+  const heartbeat = setInterval(() => beat(root, id), HEARTBEAT_MS);
+  try {
+    appendLog(root, id, `start ${spec.kind} · ${spec.modelEffort} · level ${spec.level}`);
+    const deadline = spec.deadline || Date.now() + spec.timeoutSec * 1000;
+    const hooks = {
+      onEvent: (e) => {
+        if (e.kind === "init" && e.model) appendLog(root, id, `agy reports model ${e.model}`);
+        else if (e.kind === "tool") appendLog(root, id, `${e.name} ${e.state}${e.error ? `: ${String(e.error).split("\n")[0].slice(0, 160)}` : ""}`);
+        else if (e.kind === "retry") appendLog(root, id, `retry ${e.attempt}: ${e.reason}`);
+        else if (e.kind === "result") appendLog(root, id, `result ${e.status}`);
+      },
+      shouldStop: () => cancelRequested(root, id),
+    };
+    const safeSnapshot = () => {
+      try {
+        const left = deadline - Date.now();
+        if (left <= 0) return null;
+        return snapshot(root, { timeout: Math.min(15000, left) });
+      } catch {
+        return null;
+      }
+    };
+    const before = safeSnapshot();
+    const base = { cwd: root, settingsPath: paths.settings, model: spec.model, effort: spec.effort, addDirs: spec.addDirs,
+      jsonSchemaPath: spec.jsonSchemaPath, deadline };
+    let r = await runAgy(spec.exe, { ...base, prompt: spec.prompt, conversation: spec.conversation }, hooks);
+    let denied = [...(r.result?.denied_actions || [])];
+    let continued = false;
+    const convId = r.conversationId || spec.conversation;
+    const empty = r.result && r.result.status === "SUCCESS" && !String(r.result.response || "").trim();
+    if (empty && denied.length && convId && !r.timedOut && !r.cancelled) {
+      if ((deadline - Date.now()) / 1000 >= MIN_ATTEMPT_SEC) {
+        appendLog(root, id, "agy stopped after a blocked tool call; resuming once");
+        const prompt = composeFollowUp({ policy: spec.policy, request: continuationRequest(denied) });
+        const r2 = await runAgy(spec.exe, { ...base, jsonSchemaPath: null, prompt, conversation: convId }, hooks, { retries: 0 });
+        denied = [...denied, ...(r2.result?.denied_actions || [])];
+        continued = true;
+        // The outcome is the second attempt's, failure included.
+        r = { ...r2, init: r2.init || r.init, conversationId: r2.conversationId || convId };
+      } else {
+        spec.notes.push("agy stopped after a blocked tool call, and too little time was left to resume it");
+      }
+    }
+    if (r.killFailed) appendLog(root, id, "warning: process tree termination did not confirm exit");
+    const changes = diffSnapshots(before, safeSnapshot());
+    const cid = r.conversationId || convId || null;
+    // Track conversations a plugin run opened (never handoffs or external ones).
+    if (cid && !spec.conversation && spec.kind !== "transfer") {
+      ledger.track({ id: cid, workspace: root, claudeSession: spec.claudeSession, kind: spec.kind, preview: spec.preview, jobId: id });
+    } else if (cid && spec.conversation) {
+      ledger.touch(cid, { jobId: id });
+    }
+    const cancelled = r.cancelled || cancelRequested(root, id);
+    const status = r.result?.status || (r.spawnError ? "SPAWN_ERROR" : r.notStarted ? "NOT_STARTED" : "NO_RESULT");
+    const ok = !cancelled && status === "SUCCESS" && !r.timedOut;
+    const notes = [...(spec.notes || [])];
+    if (r.stdinError) notes.push(`writing the prompt to agy failed (${r.stdinError})`);
+    if (r.killFailed) notes.push("stop was requested, but child process exit could not be confirmed");
+    const stale = ledger.list().filter((c) => Date.now() - Date.parse(c.lastUsedAt) > 7 * 86400000).length;
+    if (stale >= CLEANUP_NUDGE_COUNT) notes.push(`${stale} agy conversations created by this plugin are older than a week; /agy:cleanup removes them`);
+    let body = answerFrom(spec.kind, { ...r, cancelled });
+    if (spec.kind === "transfer" && ok && cid) {
+      body += `\n\n---\nContinue with agy in a terminal, from ${root}:\n\n    agy --conversation ${cid} --add-dir "${spec.transcriptDir}"\n\n` +
+        "That interactive session uses your own agy settings; the plugin's access level applied only to this first turn. The plugin does not track or clean up this conversation.";
+    }
+    const footer = renderFooter({
+      modelEffort: r.init?.model ? modelEffortLabel({ model: r.init.model, effort: spec.effort }) : spec.modelEffort,
+      level: spec.level, conversationId: cid, jobId: id,
+      denied, changes, continued, timedOut: r.timedOut, status, notes,
+    });
+    const text = `${body}\n\n${footer}`.trim();
+    writeFileSync(paths.out, text + "\n", { encoding: "utf8", mode: 0o600 });
+    const final = finishJob(root, id, nonce, {
+      status: ok ? "done" : "failed", conversationId: cid, actualModel: r.init?.model || null, resultStatus: status,
+      timedOut: Boolean(r.timedOut), killFailed: Boolean(r.killFailed), denied, changes: changes ? changes.length : null, continued,
+      summary: body.split(/\r?\n/).find((l) => l.trim())?.slice(0, 160) || "",
+    });
+    appendLog(root, id, `end ${final ? final.status : "unrecorded"}`);
+    return { text, ok: Boolean(final && final.status === "done") };
+  } finally {
+    clearInterval(heartbeat);
   }
-  const footer = renderFooter({
-    model: r.init?.model || spec.model || describeDefaultModel(), level: spec.level, conversationId: r.conversationId || convId, jobId: id,
-    denied, changes, continued, timedOut: r.timedOut, status, notes,
-  });
-  const text = `${body}\n\n${footer}`.trim();
-  writeFileSync(paths.out, text + "\n", "utf8");
-  updateJob(root, id, {
-    status: ok ? "done" : "failed", endedAt: new Date().toISOString(), conversationId: r.conversationId || convId,
-    actualModel: r.init?.model || null, resultStatus: status, timedOut: Boolean(r.timedOut), denied, changes: changes.length,
-    continued, summary: body.split(/\r?\n/).find((l) => l.trim())?.slice(0, 160) || "",
-  });
-  appendLog(root, id, `end ${ok ? "done" : "failed"}`);
-  return { text, ok };
 }
 
-async function cmdRun(kind, cwd, flags, positionals) {
-  const { root, id, background } = prepareRun(kind, cwd, flags, positionals);
+async function cmdRun(kind, cwd, flags, text) {
+  const { root, id, background, start } = prepareRun(kind, cwd, flags, text);
   if (background) {
     const child = spawn(process.execPath, [SELF, "_worker", "--cwd", root, "--job", id], { detached: true, stdio: "ignore", windowsHide: true });
     child.unref();
-    updateJob(root, id, { workerPid: child.pid });
-    out(`Started background job ${id} (${kind}).\nCheck progress with /agy:status ${id}; get the answer with /agy:result ${id}.`);
+    const handoff = kind === "transfer" ? " It ends with the command to continue the conversation in a terminal." : "";
+    out(`Started background job ${id} (${start}).\nCheck progress with /agy:status ${id}; get the answer with /agy:result ${id}.${handoff}`);
     return 0;
   }
-  const { text, ok } = await executeJob(root, id);
-  out(text);
+  out(`[agy] starting ${start}`);
+  const { text: output, ok } = await executeJob(root, id);
+  out(output);
   return ok ? 0 : 1;
 }
 
-async function cmdWorker(flags) {
-  const root = resolve(flags.cwd || process.cwd());
-  const id = flags.job;
+async function cmdWorker(transport) {
+  const root = resolve(transport.cwd || process.cwd());
+  const id = assertJobId(transport.job);
+  const job = readJob(root, id);
+  if (!job || job.status !== "queued" || !existsSync(jobPaths(root, id).spec)) return 2;
   try {
     await executeJob(root, id);
   } catch (e) {
-    updateJob(root, id, { status: "failed", endedAt: new Date().toISOString(), summary: e.message });
-    try { writeFileSync(jobPaths(root, id).out, `The background job failed: ${e.message}\n`, "utf8"); } catch {}
+    const p = jobPaths(root, id);
+    try { writeFileSync(p.out, `The background job failed: ${e.message}\n`, { encoding: "utf8", mode: 0o600 }); } catch {}
+    const cur = readJob(root, id);
+    if (cur && cur.owner && cur.owner.pid === process.pid) finishJob(root, id, cur.owner.nonce, { status: "failed", summary: e.message });
   }
   return 0;
-}
-
-function pidAlive(pid) {
-  if (!pid) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
-}
-
-/** Mark jobs whose worker died without finishing. */
-function reconcile(root, job) {
-  if (job.status === "running" && job.background && job.workerPid && !pidAlive(job.workerPid)) {
-    return updateJob(root, job.id, { status: "failed", endedAt: new Date().toISOString(), summary: "the background worker exited unexpectedly" });
-  }
-  return job;
 }
 
 function elapsed(job) {
@@ -329,79 +495,302 @@ function lastLogLine(root, id) {
 }
 
 async function cmdStatus(cwd, flags, positionals) {
-  const root = workspaceRoot(cwd);
+  const root = resolveWorkspaceRoot(cwd);
   const id = positionals[0];
   if (id) {
     if (!JOB_ID_RE.test(id)) throw new UserError(`Not a job id: ${id}`);
-    let job = readJob(root, id);
+    let job = reconcile(root, readJob(root, id));
     if (!job) throw new UserError(`No job ${id} in this workspace.`);
     if (flags.wait) {
-      const deadline = Date.now() + FOREGROUND_TIMEOUT_SEC * 1000;
-      while (isActive(reconcile(root, job)) && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 3000));
-        job = readJob(root, id);
+      const deadline = START + FOREGROUND_BUDGET_SEC * 1000;
+      while (isActive(job) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 2000));
+        job = reconcile(root, readJob(root, id));
       }
     }
-    job = reconcile(root, job);
-    out(`${job.id}  ${job.kind}  level ${job.level}  ${job.status}  ${elapsed(job)}`);
+    const statusNote = job.cancelRequested && isActive(job) ? " (cancelling)"
+      : job.killFailed ? " (child exit not confirmed)" : "";
+    out(`${job.id}  ${job.kind}  level ${job.level}  ${job.status}${statusNote}  ${elapsed(job)}`);
     if (job.preview) out(`request: ${job.preview}`);
-    if (job.actualModel || job.model) out(`model: ${job.actualModel || job.model}`);
+    const modelEffort = job.actualModel ? modelEffortLabel({ model: job.actualModel, effort: job.effort }) : job.modelEffort;
+    if (modelEffort) out(modelEffort);
     if (job.conversationId) out(`conversation: ${job.conversationId}`);
-    if (isActive(job)) out(`latest: ${lastLogLine(root, id)}`);
+    if (isActive(job)) out(`latest: ${lastLogLine(root, id)}${flags.wait ? " (still running; check again later)" : ""}`);
     else out(`answer: /agy:result ${job.id}`);
     return 0;
   }
-  const jobs = listJobs(root).slice(0, Number(flags.lines) || 10).map((j) => reconcile(root, j));
+  const n = flags.lines ? parseSeconds(flags.lines, "lines", "") : 10;
+  const jobs = listJobs(root).slice(0, n).map((j) => reconcile(root, j));
   if (!jobs.length) { out("No agy jobs in this workspace yet."); return 0; }
   for (const j of jobs) {
-    out(`${j.id}  ${j.kind.padEnd(18)} ${j.level.padEnd(5)} ${j.status.padEnd(9)} ${elapsed(j).padStart(7)}  ${j.preview || ""}`);
+    const note = j.killFailed ? " [exit unconfirmed]" : "";
+    out(`${j.id}  ${j.kind.padEnd(18)} ${j.level.padEnd(5)} ${j.status.padEnd(9)} ${elapsed(j).padStart(7)}  ${j.preview || ""}${note}`);
     if (isActive(j)) out(`    latest: ${lastLogLine(root, j.id)}`);
   }
   return 0;
 }
 
 function cmdResult(cwd, positionals) {
-  const root = workspaceRoot(cwd);
+  const root = resolveWorkspaceRoot(cwd);
   let id = positionals[0];
   if (id && !JOB_ID_RE.test(id)) throw new UserError(`Not a job id: ${id}`);
   if (!id) {
-    const job = listJobs(root).find((j) => !isActive(j));
+    const job = listJobs(root).map((j) => reconcile(root, j)).find((j) => !isActive(j));
     if (!job) { out("No finished agy jobs in this workspace."); return 0; }
     id = job.id;
   }
-  const job = readJob(root, id);
+  const job = reconcile(root, readJob(root, id));
   if (!job) throw new UserError(`No job ${id} in this workspace.`);
-  if (isActive(reconcile(root, job))) { out(`Job ${id} is still ${job.status}. Check /agy:status ${id}.`); return 0; }
+  if (isActive(job)) { out(`Job ${id} is still ${job.status}. Check /agy:status ${id}.`); return 0; }
   const file = jobPaths(root, id).out;
-  out(existsSync(file) ? readFileSync(file, "utf8") : `Job ${id} produced no output.`);
+  out(existsSync(file) ? readFileSync(file, "utf8") : `Job ${id} produced no output (${job.status}${job.summary ? `: ${job.summary}` : ""}).`);
   return 0;
 }
 
-function cmdCancel(cwd, positionals) {
-  const root = workspaceRoot(cwd);
+function cmdCancel(cwd, flags, positionals) {
+  const root = resolveWorkspaceRoot(cwd);
   const id = positionals[0];
   if (id && !JOB_ID_RE.test(id)) throw new UserError(`Not a job id: ${id}`);
-  const targets = listJobs(root).filter((j) => isActive(j) && (!id || j.id === id));
+  const active = listJobs(root).map((j) => reconcile(root, j)).filter((j) => isActive(j));
+  if (!id && !flags.all) {
+    if (!active.length) { out("No running agy jobs in this workspace."); return 0; }
+    out("Name the job to cancel, or pass --all to cancel every running job in this workspace:");
+    for (const j of active) out(`  ${j.id}  ${j.kind}  ${j.preview || ""}`);
+    return 2;
+  }
+  const targets = id ? active.filter((j) => j.id === id) : active;
   if (!targets.length) { out(id ? `Job ${id} is not running.` : "No running agy jobs in this workspace."); return 0; }
   for (const j of targets) {
-    killTree(j.agyPid);
-    if (j.workerPid && j.workerPid !== process.pid) killTree(j.workerPid);
-    updateJob(root, j.id, { status: "cancelled", endedAt: new Date().toISOString(), summary: "cancelled by the user" });
-    out(`Cancelled ${j.id} (${j.kind}).`);
+    const m = requestCancel(root, j.id);
+    out(m && m.status === "cancelled" ? `Cancelled ${j.id} (${j.kind}).` : `Asked ${j.id} (${j.kind}) to stop; /agy:status ${j.id} shows when it has.`);
   }
   return 0;
+}
+
+// ---------- conversations ----------
+
+function activeConversationIds() {
+  const active = new Set();
+  for (const j of listAllJobs()) {
+    const cur = isActive(j) && j.workspace ? reconcile(j.workspace, j) : j;
+    if (isActive(cur) && cur.conversationId) active.add(cur.conversationId);
+  }
+  return active;
+}
+
+function fmtTime(ms) {
+  if (!Number.isFinite(ms)) return "?";
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function describeConversation(c, active) {
+  const flags = [active.has(c.id) ? "job running" : null, c.continuedOutside ? "continued outside the plugin" : null].filter(Boolean);
+  return `  ${c.id.slice(0, 8)}  ${c.kind.padEnd(18)} last active ${fmtTime(c.lastActiveAt)}${c.activeSource === "plugin" ? " (plugin)" : ""}` +
+    `  ${c.size || "?"}${flags.length ? `  [${flags.join(", ")}]` : ""}\n      ${c.preview || "(no preview)"}`;
+}
+
+/**
+ * Delete conversations in agy and drop them from the ledger, re-checking before each
+ * batch that no conversation was released, resumed or touched concurrently.
+ */
+function deleteConversations(exe, items) {
+  const failed = [];
+  const skipped = [];
+  let deleted = 0;
+  for (let i = 0; i < items.length; i += 50) {
+    const active = activeConversationIds();
+    const batch = [];
+    for (const it of items.slice(i, i + 50)) {
+      const cur = ledger.get(it.id);
+      if (!cur || active.has(it.id) || (it.lastActiveAt != null && Date.parse(cur.lastUsedAt) > it.lastActiveAt)) {
+        skipped.push(it.id);
+        continue;
+      }
+      batch.push(it.id);
+    }
+    if (!batch.length) continue;
+    const r = agySync(exe, ["conversations", "clean", "--yes", ...batch], { encoding: "utf8", timeout: 120000 });
+    if (r.status !== 0) { failed.push(...batch); out((r.stderr || r.stdout || "").trim()); continue; }
+    ledger.remove(batch);
+    markConversationsDeleted(batch);
+    deleted += batch.length;
+  }
+  return { deleted, failed, skipped };
+}
+
+function confirmDeletion(exe, token) {
+  const queriedAt = Date.now();
+  const agyList = listAgyConversations(exe);
+  if (!agyList || !agyList.complete) {
+    throw new UserError("Could not read a complete conversation list from agy to verify activity before deleting. Nothing was deleted.");
+  }
+  let pending;
+  try { pending = ledger.takePending(token); } catch (e) { throw new UserError(e.message); }
+  const active = activeConversationIds();
+  const currentEntries = pending.items.map((it) => ledger.get(it.id)).filter(Boolean);
+  const annotatedById = new Map(ledger.annotate(currentEntries, agyList, { queriedAt }).map((c) => [c.id, c]));
+  const toDelete = [];
+  const reactivated = [];
+  for (const it of pending.items) {
+    const cur = annotatedById.get(it.id);
+    if (!cur || cur.missing || active.has(it.id)) continue;
+    const newerTime = it.lastActiveAt != null && cur.lastActiveAt > it.lastActiveAt;
+    const changedSize = it.size != null && cur.size != null && cur.size !== it.size;
+    if (newerTime || changedSize) {
+      reactivated.push(it.id);
+      continue;
+    }
+    toDelete.push({ id: it.id, lastActiveAt: cur.lastActiveAt });
+  }
+  if (reactivated.length) {
+    out(`Skipped ${reactivated.length} conversation(s) that had new activity after the preview: ${reactivated.map((x) => x.slice(0, 8)).join(", ")}`);
+  }
+  if (!toDelete.length) { out("Nothing left to delete: those conversations are gone, released, in use, or had new activity."); return 0; }
+  const { deleted, failed, skipped } = deleteConversations(exe, toDelete);
+  if (skipped.length) out(`Skipped ${skipped.length} conversation(s) that changed concurrently before deletion.`);
+  out(failed.length ? `Deleted ${deleted} of ${deleted + failed.length}; the rest failed (see above).` : `Deleted ${deleted} agy conversation(s).`);
+  return failed.length ? 1 : 0;
+}
+
+function previewDeletion(candidates, confirmCommand) {
+  if (!candidates.length) { out("No conversations to delete."); return 0; }
+  const token = ledger.savePending(candidates.map((c) => ({ id: c.id, lastActiveAt: c.lastActiveAt, size: c.size })), confirmCommand);
+  out(`These ${candidates.length} agy conversation(s) would be deleted permanently from agy's history:`);
+  const active = new Set();
+  for (const c of candidates) out(describeConversation(c, active));
+  if (candidates.some((c) => c.continuedOutside)) out("\nConversations marked \"continued outside the plugin\" were used directly in agy after the plugin's last run; release them instead if you still need them.");
+  out(`\nTo delete exactly these, confirm with: ${confirmCommand} --confirm ${token}   (valid for 30 minutes)`);
+  return 0;
+}
+
+function scopedEntries(flags, cwd) {
+  const session = flags.session || currentClaudeSession();
+  if (flags.all) return { entries: ledger.list(), scope: "all workspaces" };
+  if (flags.workspace || !session) {
+    const root = resolveWorkspaceRoot(cwd);
+    return { entries: ledger.list({ workspace: root }), scope: `workspace ${root}` };
+  }
+  return { entries: ledger.list({ claudeSession: session }), scope: `Claude session ${session}` };
+}
+
+function cmdConversations(cwd, flags, positionals, { previewOnly = false } = {}) {
+  const [action = "list", ...ids] = positionals;
+  if (!["list", "show", "clean", "release"].includes(action)) throw new UserError(`Unknown action "${action}". Use list, show, clean or release.`);
+  if (previewOnly && flags.confirm) throw new ArgError("--confirm is not allowed in preview mode.");
+  if (action === "clean" && flags.confirm) return confirmDeletion(requireAgy(), flags.confirm);
+  if (flags.confirm) throw new UserError("--confirm only applies to clean.");
+  const exe = findAgy();
+  const queriedAt = Date.now();
+  const agyList = exe ? listAgyConversations(exe) : null;
+  const active = activeConversationIds();
+
+  if (action === "release") {
+    if (!ids.length) throw new UserError("Name the conversations to release.");
+    const r = ledger.resolveIds(ids);
+    if (r.errors.length) throw new UserError(r.errors.join("\n"));
+    ledger.remove(r.ids);
+    out(`Released ${r.ids.length} conversation(s); the plugin no longer tracks or cleans them. Continue one in a terminal with:`);
+    for (const id of r.ids) out(`  agy --conversation ${id}`);
+    return 0;
+  }
+  if (action === "show") {
+    if (ids.length !== 1) throw new UserError("show takes one conversation id.");
+    const r = ledger.resolveIds(ids);
+    if (r.errors.length) throw new UserError(r.errors.join("\n"));
+    const [c] = ledger.annotate([ledger.get(r.ids[0])], agyList, { queriedAt });
+    out(`conversation ${c.id}${c.missing ? "  (no longer in agy's history)" : ""}`);
+    out(`kind ${c.kind} · workspace ${c.workspace} · Claude session ${c.claudeSession || "unknown"}`);
+    out(`created ${fmtTime(Date.parse(c.createdAt))} · last plugin use ${fmtTime(Date.parse(c.lastUsedAt))} · last active ${fmtTime(c.lastActiveAt)} · size ${c.size || "?"}`);
+    if (c.continuedOutside) out("continued outside the plugin after its last run");
+    out(`request: ${c.preview || "(none)"}`);
+    const jobs = listAllJobs().filter((j) => j.conversationId === c.id).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+    for (const j of jobs) out(`  job ${j.id}  ${j.kind}  ${j.status}`);
+    out(`continue in a terminal: cd "${c.workspace}" && agy --conversation ${c.id}`);
+    return 0;
+  }
+
+  let entries;
+  let scope;
+  if (action === "clean" && ids.length) {
+    const r = ledger.resolveIds(ids);
+    if (r.errors.length) throw new UserError(r.errors.join("\n"));
+    entries = r.ids.map((id) => ledger.get(id));
+    scope = "the given conversations";
+  } else {
+    if (action === "clean" && !flags.all && !flags.workspace && !flags.session) throw new UserError("Name the conversations to clean, or choose a scope with --session <id>, --workspace or --all.");
+    ({ entries, scope } = scopedEntries(flags, cwd));
+  }
+  const annotated = ledger.annotate(entries, agyList, { queriedAt });
+  const dropped = agyList && agyList.complete ? ledger.reconcileMissing(annotated, { queriedAt }) : 0;
+  const present = annotated.filter((c) => !c.missing);
+  if (action === "clean") {
+    const busy = present.filter((c) => active.has(c.id));
+    if (busy.length) out(`Skipping ${busy.length} conversation(s) with a running job.`);
+    return previewDeletion(present.filter((c) => !active.has(c.id)), "/agy:conversations clean");
+  }
+  const listNote = !agyList ? " (agy's list could not be read; times are the plugin's own)"
+    : !agyList.complete ? " (agy's list was only partially parsed; missing entries were not dropped)" : "";
+  out(`agy conversations tracked by the plugin (${scope})${listNote}:`);
+  if (dropped) out(`(${dropped} conversation(s) no longer in agy's history were dropped from the list)`);
+  if (!present.length) { out("  none"); return 0; }
+  const bySession = new Map();
+  for (const c of present) {
+    const k = c.claudeSession || null;
+    if (!bySession.has(k)) bySession.set(k, []);
+    bySession.get(k).push(c);
+  }
+  for (const [k, list] of bySession) {
+    out(k ? `\nClaude Code session ${k}:` : "\nNo Claude Code session recorded:");
+    for (const c of list) out(describeConversation(c, active));
+  }
+  out("\nActions: show <id> · clean <id…> · release <id…> (ids may be shortened to 6+ characters).");
+  return 0;
+}
+
+function cmdCleanup(cwd, flags, { previewOnly = false } = {}) {
+  const exe = requireAgy();
+  if (previewOnly && flags.confirm) throw new ArgError("--confirm is not allowed in preview mode.");
+  if (flags.confirm) return confirmDeletion(exe, flags.confirm);
+  const maxAge = flags.all ? 0 : parseDuration(flags["older-than"] || "7d");
+  if (maxAge === null) throw new UserError(`Cannot parse --older-than "${flags["older-than"]}" (use e.g. 7d, 12h, 2w).`);
+  const queriedAt = Date.now();
+  const agyList = listAgyConversations(exe);
+  if (!agyList || !agyList.complete) throw new UserError("Could not read a complete conversation list from agy, so inactivity cannot be judged. Nothing was selected.");
+  const annotated = ledger.annotate(ledger.list(), agyList, { queriedAt });
+  const dropped = ledger.reconcileMissing(annotated, { queriedAt });
+  if (dropped) out(`(${dropped} tracked conversation(s) were already gone from agy's history and were dropped from the list)`);
+  const active = activeConversationIds();
+  const now = Date.now();
+  const candidates = annotated.filter((c) => !c.missing && !active.has(c.id) && now - c.lastActiveAt >= maxAge);
+  out(flags.all ? "Selection: every conversation tracked by the plugin (no running job)." : `Selection: tracked conversations with no activity for ${flags["older-than"] || "7d"} (no running job).`);
+  return previewDeletion(candidates, "/agy:cleanup");
+}
+
+// ---------- models ----------
+
+/** What a run without --model / --effort uses: "model … · effort …" and where it comes from. */
+function describeDefaultRun(models = []) {
+  const cfg = readConfig();
+  let r = { model: null, effort: cfg.defaultEffort || null };
+  if (cfg.defaultModel) {
+    try { r = resolveModel(cfg.defaultModel, models, cfg.defaultEffort || null); } catch { r = { model: cfg.defaultModel, effort: cfg.defaultEffort || null }; }
+  }
+  const label = modelEffortLabel({ model: r.model, effort: r.effort, agyModel: r.model ? null : currentAgyModel() });
+  if (cfg.defaultModel) return `${label} (set with /agy:model)`;
+  return `${label} (agy's current model is the one selected in agy's own CLI${cfg.defaultEffort ? "; the effort is set with /agy:model" : ""})`;
 }
 
 function cmdModels(flags) {
   const exe = requireAgy();
-  const { models, cached, stale, error } = listModels(exe, { force: Boolean(flags.refresh) });
-  const cfg = readConfig();
-  out(`Default model: ${cfg.defaultModel ? `${cfg.defaultModel} (set with /agy:model)` : "agy's own default"}${cfg.defaultEffort ? `, effort ${cfg.defaultEffort}` : ""}`);
+  const { models, live, stale, error } = listModels(exe, { force: Boolean(flags.refresh) });
+  out(`Runs without --model use: ${describeDefaultRun(models)}`);
   if (!models.length) {
     out(`\nCould not read the model list${error ? `: ${error}` : ""}. Sign in by running \`agy\` once in a terminal.`);
     return 1;
   }
-  out(`\nModels available to this account${cached ? (stale ? " (cached, stale)" : " (cached)") : ""}:`);
+  out(`\nModels available to this account${live ? "" : stale ? " (cached; agy models failed just now)" : " (cached)"}:`);
   const w = Math.max(...models.map((m) => m.slug.length));
   for (const m of models) {
     const a = aliasesFor(m.slug, models);
@@ -414,76 +803,85 @@ function cmdModels(flags) {
 
 function cmdModel(flags, positionals) {
   const cfg = readConfig();
-  const value = (flags.model || positionals.join(" ")).trim();
+  const value = positionals.join(" ").trim();
   if (!value && !flags.effort) {
-    out(`Default model: ${cfg.defaultModel || "agy's own default"}${cfg.defaultEffort ? `, effort ${cfg.defaultEffort}` : ""}`);
-    out("Set it with /agy:model <slug | label | alias> [--effort <level>]; reset with /agy:model default.");
+    const exe = findAgy();
+    out(`Runs without --model use: ${describeDefaultRun(exe ? listModels(exe).models : [])}`);
+    out("Set a default with /agy:model <slug | label | alias> [--effort <level>]; go back to agy's current model with /agy:model default.");
     return 0;
   }
   if (value === "default" || value === "reset") {
     delete cfg.defaultModel;
     delete cfg.defaultEffort;
     writeConfig(cfg);
-    out("Default reset: runs use agy's own default model.");
+    out("Default reset: runs without --model use agy's current model (the one selected in agy's own CLI).");
     return 0;
   }
+  const next = { ...cfg };
+  if (value) next.defaultModel = value;
+  if (flags.effort) next.defaultEffort = String(flags.effort).toLowerCase();
   const exe = requireAgy();
   const { models } = listModels(exe);
   let resolved;
-  try { resolved = resolveModel(value || cfg.defaultModel, models, flags.effort || null); } catch (e) { throw new UserError(e.message); }
-  if (value) cfg.defaultModel = value;
-  if (flags.effort) cfg.defaultEffort = String(flags.effort).toLowerCase();
-  writeConfig(cfg);
-  out(`Default model set to "${cfg.defaultModel}"${cfg.defaultEffort ? ` with effort ${cfg.defaultEffort}` : ""} → currently ${resolved.model}${resolved.effort ? ` --effort ${resolved.effort}` : ""}.`);
-  if (resolved.source === "passthrough" && models.length && !models.some((m) => m.slug === value || m.label === value)) {
-    out(`Note: "${value}" is not in this account's model list; agy will reject it until it is available. See /agy:models.`);
-  }
+  try { resolved = resolveModel(next.defaultModel || null, models, next.defaultEffort || null); } catch (e) { throw new UserError(e.message); }
+  writeConfig(next);
+  out(`Default set. Runs without --model now use: ${modelEffortLabel({ model: resolved.model, effort: resolved.effort, agyModel: resolved.model ? null : currentAgyModel() })}.`);
+  if (resolved.source === "passthrough" && models.length) out(`Note: "${value}" is not in this account's model list; agy will reject it until it is available. See /agy:models.`);
   return 0;
 }
 
+// ---------- maintenance ----------
+
+const PROBE_TOKEN = "AGY_SANDBOX_OK";
+
 async function probeSandbox(exe, root) {
-  const settings = buildSettings({ level: "read", root, sandbox: true, sensitiveRules: [] });
+  const settings = buildSettings({ level: "read", sandbox: true });
   const file = join(tmpdir(), `agy-cc-probe-${process.pid}.json`);
   writeJson(file, settings);
   try {
-    const r = await runAgy(exe, { cwd: root, settingsPath: file, timeoutSec: 120,
-      prompt: "Run exactly this terminal command and reply with its output only: echo AGY_SANDBOX_OK" });
-    const resp = String(r.result?.response || "");
+    const prompt = `${labelLine("probe", "sandbox check")}\nRun exactly this terminal command and reply with its output only: echo ${PROBE_TOKEN}`;
+    const r = await runAgy(exe, { cwd: root, settingsPath: file, timeoutSec: 120, prompt });
+    if (r.conversationId) ledger.track({ id: r.conversationId, workspace: root, claudeSession: currentClaudeSession(), kind: "probe", preview: "sandbox check" });
     const denied = r.result?.denied_actions || [];
-    if (resp.includes("AGY_SANDBOX_OK") && !denied.length) return { available: true, detail: "probe command ran in the sandbox" };
-    if (denied.some((d) => d.action === "command")) return { available: false, detail: "probe command was denied (no sandbox)" };
-    return { available: null, detail: `inconclusive: ${(r.result?.error || resp || r.stderr || "no output").trim().slice(0, 200)}` };
+    const ran = r.tools.some((t) => t.name === "run_command" && t.state === "DONE" && String(t.output || "").includes(PROBE_TOKEN));
+    if (ran && !denied.length) return { available: true, detail: "the probe command ran in the sandbox" };
+    if (denied.some((d) => d.action === "command")) return { available: false, detail: "the probe command was denied (no sandbox)" };
+    return { available: null, detail: `inconclusive: ${(r.result?.error || r.result?.response || r.stderr || "no output").trim().slice(0, 200)}` };
   } finally {
     try { unlinkSync(file); } catch {}
   }
 }
 
 async function cmdSetup(cwd, flags) {
-  const root = workspaceRoot(cwd);
+  const root = resolveWorkspaceRoot(cwd);
   out(`node: ${process.version}`);
   const exe = findAgy();
-  out(`agy: ${exe || "NOT FOUND — run /agy:install, or set AGY_BIN"}`);
+  out(`agy: ${exe || "NOT FOUND (run /agy:install, or set AGY_BIN)"}`);
   if (!exe) return 1;
   const version = agyVersion(exe);
   const old = version && compareSemver(version, MIN_AGY_VERSION) < 0;
-  out(`agy version: ${version || "unknown"}${old ? ` — older than ${MIN_AGY_VERSION}, run /agy:update` : ""}`);
+  out(`agy version: ${version || "unknown"}${old ? ` (older than ${MIN_AGY_VERSION}; run /agy:update)` : ""}`);
   const list = listModels(exe, { force: true });
-  if (list.models.length) out(`sign-in: OK (${list.models.length} models available${list.models.length <= 6 ? "; a list this short can mean the sign-in is incomplete" : ""})`);
-  else out(`sign-in: FAILED — run \`agy\` once in a terminal to sign in${list.error ? ` (${list.error.split("\n")[0]})` : ""}`);
+  const signedIn = list.live;
+  if (signedIn) out(`sign-in: OK (${list.models.length} models available${list.models.length <= 6 ? "; a list this short can mean the sign-in is incomplete" : ""})`);
+  else out(`sign-in: FAILED. Run \`agy\` once in a terminal to sign in${list.error ? ` (${list.error.split("\n")[0]})` : ""}${list.stale ? "; a cached model list exists from an earlier sign-in" : ""}`);
   if (flags.probe) {
     out("sandbox: probing with one real agy run…");
     const p = await probeSandbox(exe, root);
-    if (p.available !== null) saveSandboxProbe(p.available, p.detail);
+    if (p.available !== null) saveSandboxProbe(p.available, p.detail, exe);
     out(`sandbox: ${p.available === null ? "UNKNOWN" : p.available ? "available" : "NOT available"} (${p.detail})`);
   } else {
-    const s = sandboxStatus();
-    out(`sandbox: ${s.available ? "available" : "NOT available"} (${s.method}: ${s.detail})${s.method === "probe" ? "" : " — /agy:setup --probe checks with one real run"}`);
+    const s = sandboxStatus(exe);
+    out(`sandbox: ${s.available ? "available" : "NOT available"} (${s.method}: ${s.detail})${s.method === "probe" ? "" : "; /agy:setup --probe checks with one real run"}`);
   }
-  const cfg = readConfig();
-  out(`default model: ${cfg.defaultModel || "agy's own default"}${cfg.defaultEffort ? `, effort ${cfg.defaultEffort}` : ""}`);
-  out(`data directory: ${dataDir()}`);
+  out(`runs without --model use: ${describeDefaultRun(list.models)}`);
+  const session = currentClaudeSession();
+  out(session
+    ? `Claude Code session: ${session} (runs and conversations are filed under it)`
+    : "Claude Code session: not detected. The plugin's hook sets it when a Claude Code session starts, so start a new session after installing. Until then runs are not filed under a session, and --resume without an id uses the newest conversation in the workspace.");
+  out(`data directory: ${dataDir()} (job records, prompts and outputs are kept here)`);
   out(`workspace: ${root}`);
-  return list.models.length && !old ? 0 : 1;
+  return signedIn && !old ? 0 : 1;
 }
 
 function cmdInstall(flags) {
@@ -495,9 +893,27 @@ function cmdInstall(flags) {
     out(`agy is not installed. The official installer would run:\n  ${cmd}\nRe-run with --yes to install.`);
     return 2;
   }
-  const r = IS_WIN
-    ? spawnSync("powershell", ["-NoProfile", "-Command", "irm https://antigravity.google/cli/install.ps1 | iex"], { stdio: "inherit" })
-    : spawnSync("bash", ["-c", "curl -fsSL https://antigravity.google/cli/install.sh | bash"], { stdio: "inherit" });
+  const shellExe = findInstallShell();
+  if (!shellExe) {
+    out(`Could not locate ${IS_WIN ? "powershell.exe" : "bash"} in trusted system directories or PATH. Run manually:\n  ${cmd}`);
+    return 1;
+  }
+  const installEnv = envWithSanitizedPath();
+  if (!installEnv) {
+    out(`Could not build a safe PATH without relative entries. Run manually:\n  ${cmd}`);
+    return 1;
+  }
+  let r;
+  if (IS_WIN) {
+    r = spawnSync(shellExe, ["-NoProfile", "-Command", "irm https://antigravity.google/cli/install.ps1 | iex"], { stdio: "inherit", env: installEnv });
+  } else {
+    const curlExe = findCurl();
+    if (!curlExe) {
+      out(`Could not locate curl in trusted system directories or PATH. Run manually:\n  ${cmd}`);
+      return 1;
+    }
+    r = spawnSync(shellExe, ["-c", '"$1" -fsSL https://antigravity.google/cli/install.sh | "$2"', "_", curlExe, shellExe], { stdio: "inherit", env: installEnv });
+  }
   const now = findAgy();
   if (now) { out(`\nagy installed: ${now}\nNext: run \`agy\` once in a terminal to sign in, then /agy:setup.`); return 0; }
   out(`\nThe installer finished (exit ${r.status}) but agy was not found. Open a new terminal (PATH may have changed) or set AGY_BIN.`);
@@ -508,9 +924,13 @@ function cmdUpdate() {
   const exe = requireAgy();
   const before = agyVersion(exe);
   out(`Updating agy (current ${before || "unknown"})…`);
-  agySync(exe, ["update"], { stdio: "inherit", timeout: 300000 });
+  const r = agySync(exe, ["update"], { stdio: "inherit", timeout: 300000 });
   const after = agyVersion(exe);
   clearModelCache();
+  if (r.status !== 0) {
+    out(`agy update failed (${r.error ? r.error.message : `exit ${r.status}`}). Version is ${after || "unknown"}. Try \`agy update\` in a terminal.`);
+    return 1;
+  }
   out(`agy version: ${before || "?"} → ${after || "?"}. The model list will be re-read on next use.`);
   if (after && before && after !== before) {
     const log = agySync(exe, ["changelog"], { encoding: "utf8", timeout: 30000 }).stdout || "";
@@ -520,27 +940,6 @@ function cmdUpdate() {
   return 0;
 }
 
-function cmdCleanup(flags) {
-  const exe = requireAgy();
-  const maxAge = flags.all ? 0 : parseDuration(flags["older-than"] || "7d");
-  if (maxAge === null) throw new UserError(`Cannot parse --older-than "${flags["older-than"]}" (use e.g. 7d, 12h, 2w).`);
-  const now = Date.now();
-  const jobs = listAllJobs().filter((j) => j.conversationId && !j.conversationCleaned && !isActive(j) &&
-    (flags.all || j.kind !== "transfer") && now - Date.parse(j.endedAt || j.createdAt) >= maxAge);
-  const ids = [...new Set(jobs.map((j) => j.conversationId))];
-  if (!ids.length) { out("No plugin-created agy conversations match."); return 0; }
-  out(`${flags["dry-run"] ? "Would delete" : "Deleting"} ${ids.length} agy conversation(s) created by this plugin${flags.all ? "" : ` (older than ${flags["older-than"] || "7d"}; handoff conversations kept)`}.`);
-  if (flags["dry-run"]) { for (const id of ids) out(`  ${id}`); return 0; }
-  let failed = 0;
-  for (let i = 0; i < ids.length; i += 50) {
-    const r = agySync(exe, ["conversations", "clean", "--yes", ...ids.slice(i, i + 50)], { encoding: "utf8", timeout: 120000 });
-    if (r.status !== 0) { failed++; out((r.stderr || r.stdout || "").trim()); }
-  }
-  if (!failed) for (const j of jobs) { try { writeJson(j._metaPath, { ...readJson(j._metaPath, {}), conversationCleaned: true }); } catch {} }
-  out(failed ? "Some deletions failed; see above." : "Done.");
-  return failed ? 1 : 0;
-}
-
 function cmdNewInput() {
   out(join(tmpdir(), `agy-input-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.txt`));
   return 0;
@@ -548,45 +947,53 @@ function cmdNewInput() {
 
 function cmdHelp() {
   out([
-    "agy companion — usage: node agy-companion.mjs <command> [flags]",
+    "agy companion usage: node agy-companion.mjs <command> --input <file>",
+    "The input file holds the user's arguments: for run commands, leading options then the request text.",
     "",
-    "Run commands (input via --input <file>: leading flags, then the request text):",
-    "  ask | plan | research | review | adversarial-review | rescue | transfer",
-    "  level:   --read | --write | --auto        (default: rescue → write, others → read)",
-    "  model:   --model <slug|label|alias>  --effort <low|medium|high|xhigh|max>",
-    "  session: --resume [conversation-id|job-id]   --background   --timeout <seconds>",
-    "  secrets: --allow-sensitive (read level)   --protect-sensitive (write/auto)",
-    "  review:  --base <ref>      transfer: --source <session .jsonl>",
+    "Run commands: ask | plan | research | rescue   (--read | --write | --auto)",
+    "              review | adversarial-review      (read only; --base <ref>)",
+    "              transfer                         (read only; background by default, --foreground waits; --source <session .jsonl>)",
+    "  options:  --model <slug|label|alias>  --effort <low|medium|high|xhigh|max>  --timeout <seconds>",
+    "            --resume [conversation-id|job-id] (not for transfer)  --background",
+    "            --allow-sensitive (read level)  --protect-sensitive (write/auto)",
     "",
-    "Jobs:        status [id] [--wait] | result [id] | cancel [id]",
-    "Models:      models [--refresh] | model [value|default] [--effort <level>]",
-    "Maintenance: setup [--probe] | install [--yes] | update | cleanup [--older-than 7d|--all] [--dry-run] | new-input",
+    "Jobs:          status [id] [--wait] [--lines N] | result [id] | cancel <id> | cancel --all",
+    "Conversations: conversations [list|show <id>|clean <id…>|release <id…>] [--session <id>|--workspace|--all]",
+    "               conversations clean --confirm <token> | cleanup [--older-than 7d|--all] | cleanup --confirm <token>",
+    "Models:        models [--refresh] | model [value|default] [--effort <level>]",
+    "Maintenance:   setup [--probe] | install [--yes] | update | new-input",
   ].join("\n"));
   return 0;
 }
 
 async function main() {
-  const { sub, flags, positionals } = parseArgv(process.argv.slice(2));
-  const cwd = flags.cwd ? resolve(flags.cwd) : process.cwd();
-  if (RUN_KINDS.includes(sub)) return cmdRun(sub, cwd, flags, positionals);
+  const { sub, transport, tokens } = parseArgv(process.argv.slice(2));
+  const cwd = transport.cwd ? resolve(transport.cwd) : process.cwd();
+  if (sub === "_worker") return cmdWorker(transport);
+  if (sub === undefined || sub === "--help") return cmdHelp();
+  if (!SPECS[sub]) throw new UserError(`Unknown command "${sub}". Run with "help" for usage.`);
+  if (RUN_KINDS.includes(sub)) {
+    const { flags, text } = readRunInput(sub, transport, tokens);
+    return cmdRun(sub, cwd, flags, text);
+  }
+  const { flags, positionals } = readAdminInput(sub, transport, tokens);
   switch (sub) {
-    case "_worker": return cmdWorker(flags);
     case "status": return cmdStatus(cwd, flags, positionals);
     case "result": return cmdResult(cwd, positionals);
-    case "cancel": return cmdCancel(cwd, positionals);
+    case "cancel": return cmdCancel(cwd, flags, positionals);
+    case "conversations": return cmdConversations(cwd, flags, positionals, { previewOnly: Boolean(transport.preview) });
+    case "cleanup": return cmdCleanup(cwd, flags, { previewOnly: Boolean(transport.preview) });
     case "models": return cmdModels(flags);
     case "model": return cmdModel(flags, positionals);
     case "setup": return cmdSetup(cwd, flags);
     case "install": return cmdInstall(flags);
     case "update": return cmdUpdate();
-    case "cleanup": return cmdCleanup(flags);
     case "new-input": return cmdNewInput();
-    case undefined: case "help": case "--help": return cmdHelp();
-    default: throw new UserError(`Unknown command "${sub}". Run with "help" for usage.`);
+    default: return cmdHelp();
   }
 }
 
 main().then((code) => { process.exitCode = code ?? 0; }).catch((e) => {
-  if (e instanceof UserError) { out(e.message); process.exitCode = 2; }
+  if (e instanceof UserError || e instanceof ArgError) { out(e.message); process.exitCode = 2; }
   else { out(`agy companion error: ${e.stack || e.message}`); process.exitCode = 1; }
 });

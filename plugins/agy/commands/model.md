@@ -8,11 +8,9 @@ Raw arguments:
 
 $ARGUMENTS
 
-- With no arguments, run:
-  `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" model`
-- Otherwise pass the value as one argument (quote labels that contain spaces), for example:
-  `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" model "Gemini 4 Hydrogen (High)"`
-  `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" model hydrogen --effort high`
-  `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" model default`
+Steps:
 
-The setting is stored in the plugin's own config and applies immediately. Report the result.
+- Get a fresh input file path: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" new-input`
+- Write the raw arguments above to that path exactly as given (it may be empty). Quote labels containing spaces if needed (for example `"Gemini 4 Hydrogen (High)"`).
+- Run it: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" model --input "<path>"`
+- The setting is stored in the plugin's own config and applies immediately. Report the result.

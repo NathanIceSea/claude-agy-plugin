@@ -2,14 +2,13 @@
   "name": "agy-cc",
   "owner": { "name": "NathanIceSea" },
   "metadata": {
-    "description": "Use Google Antigravity (the agy CLI) from Claude Code as a second model: independent plans, reviews, research, delegated edits, and session handoff — with per-run permission levels enforced through agy settings.",
+    "description": "Use Google Antigravity (the agy CLI) from Claude Code as a second model: independent plans, reviews, research, delegated edits and session handoff, with per-run access levels enforced through agy settings.",
     "version": "3.0.0"
   },
   "plugins": [
     {
       "name": "agy",
-      "description": "Second opinions, independent plans, code review, research, delegated edits and session handoff via the agy CLI, with read / write / auto permission levels.",
-      "version": "3.0.0",
+      "description": "Second opinions, independent plans, code review, research, delegated edits and session handoff via the agy CLI, with read, write and auto access levels.",
       "author": { "name": "NathanIceSea" },
       "source": "./plugins/agy"
     }

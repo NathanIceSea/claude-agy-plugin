@@ -4,7 +4,7 @@ import { ROLES, composeFollowUp, composePrompt, continuationRequest } from "../p
 import { renderFooter, renderReview, structuredFrom } from "../plugins/agy/scripts/lib/render.mjs";
 
 test("prompt order: policy, role, material, request", () => {
-  const p = composePrompt({ policy: "SESSION POLICY — x", role: ROLES.plan, material: [{ title: "Problem brief", body: "B" }, { title: "Empty", body: "  " }], request: "Write the plan." });
+  const p = composePrompt({ policy: "SESSION POLICY: x", role: ROLES.plan, material: [{ title: "Problem brief", body: "B" }, { title: "Empty", body: "  " }], request: "Write the plan." });
   const iPolicy = p.indexOf("SESSION POLICY");
   const iRole = p.indexOf("## Role");
   const iBrief = p.indexOf("## Problem brief");
@@ -15,8 +15,8 @@ test("prompt order: policy, role, material, request", () => {
 });
 
 test("follow-up turns repeat the policy", () => {
-  const p = composeFollowUp({ policy: "SESSION POLICY — y", request: "And the tests?" });
-  assert.match(p, /^SESSION POLICY — y\n\n## Request\nAnd the tests\?$/);
+  const p = composeFollowUp({ policy: "SESSION POLICY: y", request: "And the tests?" });
+  assert.match(p, /^SESSION POLICY: y\n\n## Request\nAnd the tests\?$/);
 });
 
 test("continuation request names the blocked actions", () => {
@@ -35,7 +35,7 @@ test("renderReview orders by severity and shows category and location", () => {
     { severity: "critical", category: "correctness", file: "a.js", line: 4, title: "Bug", detail: "d2", suggestion: "fix" },
   ] });
   assert.ok(md.indexOf("Bug") < md.indexOf("Naming"));
-  assert.match(md, /\[critical · correctness\] Bug\*\* — `a\.js:4`/);
+  assert.match(md, /\[critical · correctness\] Bug\*\* \(`a\.js:4`\)/);
   assert.match(md, /\*Fix:\* fix/);
   assert.match(md, /\*\*Verdict:\*\* needs-changes/);
   assert.equal(renderReview({ summary: "x" }), null);
@@ -50,11 +50,11 @@ test("structuredFrom: structured_output, then JSON (fenced or not) in the respon
 });
 
 test("footer lines", () => {
-  const f = renderFooter({ model: "m", level: "read", conversationId: "c", jobId: "j", denied: [{ action: "command", display_name: "Bash" }],
+  const f = renderFooter({ modelEffort: "model m · effort high", level: "read", conversationId: "c", jobId: "j", denied: [{ action: "command", display_name: "Bash" }],
     changes: ["a.js"], continued: true, timedOut: true, status: "SUCCESS", notes: ["n1"] });
-  assert.match(f, /^\[agy\] model m · level read · conversation c · job j/);
+  assert.match(f, /^\[agy\] model m · effort high · level read · conversation c · job j/);
   assert.match(f, /blocked by policy: Bash/);
-  assert.match(f, /UNEXPECTED for a read-only run: a\.js/);
+  assert.match(f, /\(UNEXPECTED for a read-only run\): a\.js/);
   assert.match(f, /time limit/);
   assert.match(f, /resumed the conversation once/);
   assert.match(f, /\[agy\] n1/);

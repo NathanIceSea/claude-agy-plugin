@@ -1,5 +1,5 @@
 // Models: parse `agy models`, cache the list, and resolve aliases / labels / slugs into
-// what `--model` and `--effort` should receive. Nothing here hardcodes a model name —
+// what `--model` and `--effort` should receive. Nothing here hardcodes a model name;
 // the lineup changes often and differs per account.
 import { join } from "node:path";
 import { dataDir, ensureDir, readJson, writeJson } from "./paths.mjs";
@@ -47,6 +47,19 @@ export function tierOf(slug) {
   return m ? m[1] : null;
 }
 
+const LABEL_TIER_RE = /\((low|medium|high|xhigh|max)\)\s*$/i;
+
+/**
+ * "model … · effort …" for a run. `model` is the slug passed to agy (or reported by it);
+ * without one agy uses its current model, named when agy's settings record it. A tiered
+ * slug or label ("…-high", "… (High)") fixes the effort when --effort is not given.
+ */
+export function modelEffortLabel({ model = null, effort = null, agyModel = null } = {}) {
+  const name = model || (agyModel ? `agy's current model (${agyModel})` : "agy's current model");
+  const tier = model ? tierOf(model) : LABEL_TIER_RE.exec(agyModel || "")?.[1]?.toLowerCase() || null;
+  return `model ${name} · effort ${effort || tier || "default"}`;
+}
+
 /** Numeric version tuple found in a slug ("gemini-3.8-flash" -> [3, 8]). */
 function versionOf(slug) {
   const m = /(\d+(?:[.-]\d+)*)/.exec(slug);
@@ -65,9 +78,9 @@ const TIER_PREFERENCE = ["medium", "high", "low", "xhigh", "max", null];
 
 /**
  * Resolve user input into { model, effort, label, source }.
- *   model  — value for --model (null = let agy use its default)
- *   effort — value for --effort (null = none)
- *   source — "default" | "exact" | "alias" | "passthrough"
+ *   model: value for --model (null = let agy use its default)
+ *   effort: value for --effort (null = none)
+ *   source: "default" | "exact" | "alias" | "passthrough"
  */
 export function resolveModel(input, models = [], effort = null) {
   const eff = effort ? String(effort).toLowerCase() : null;
@@ -112,11 +125,11 @@ export function resolveModel(input, models = [], effort = null) {
     return { model: members[0].slug, effort: null, label: members[0].label, source: "alias" };
   }
 
-  // Unknown here — agy validates it and lists the available models on failure.
+  // Unknown here; agy validates it and lists the available models on failure.
   return { model: raw, effort: eff, label: raw, source: "passthrough" };
 }
 
-/** Which alias (if any) names a slug — for display in /agy:models. */
+/** Which alias (if any) names a slug, for display in /agy:models. */
 export function aliasesFor(slug, models) {
   const names = [];
   for (const [alias, re] of Object.entries(ALIASES)) {
@@ -155,7 +168,7 @@ export function cacheIsFresh(entry, fingerprint, now = Date.now()) {
 /**
  * Whether resolving needs the model list: aliases always do, and so does any explicit
  * model combined with --effort (to pick the right tier). A bare slug or label passes
- * straight through — agy validates it.
+ * straight through; agy validates it.
  */
 export function needsModelList(input, effort = null) {
   if (!input) return false;

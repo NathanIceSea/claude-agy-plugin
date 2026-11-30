@@ -7,14 +7,24 @@ import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const COMPANION = join(HERE, "..", "plugins", "agy", "scripts", "agy-companion.mjs");
+export const SESSION_HOOK = join(HERE, "..", "plugins", "agy", "scripts", "session-hook.mjs");
 export const FAKE_AGY = join(HERE, "fixtures", "fake-agy.mjs");
 
 export function tempDir(prefix = "agy-cc-test-") {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
+/** Env without git repository-redirection variables that can hijack temporary repos. */
+export function cleanGitEnv(base = process.env) {
+  const env = { ...base };
+  for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) {
+    delete env[k];
+  }
+  return env;
+}
+
 export function gitSync(cwd, ...args) {
-  const r = spawnSync("git", args, { cwd, encoding: "utf8" });
+  const r = spawnSync("git", args, { cwd, encoding: "utf8", env: cleanGitEnv() });
   if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr}`);
   return r.stdout;
 }
@@ -46,11 +56,26 @@ export function writeFiles(dir, files) {
 export function fakeEnv(extra = {}) {
   const home = tempDir("agy-cc-home-");
   const log = join(home, "fake-agy.log");
+  const convs = join(home, "fake-agy-convs.json");
+  const base = cleanGitEnv();
+  delete base.AGY_CC_CLAUDE_SESSION;
+  delete base.AGY_CC_TRANSCRIPT;
   return {
     home,
     log,
-    env: { ...process.env, AGY_BIN: FAKE_AGY, AGY_CC_HOME: home, AGY_CC_SANDBOX: "1", FAKE_AGY_LOG: log,
-      FAKE_AGY_STATE: join(home, "fake-agy.count"), ...extra },
+    convs,
+    env: {
+      ...base,
+      AGY_BIN: FAKE_AGY,
+      AGY_CC_HOME: home,
+      AGY_CC_SANDBOX: "1",
+      // Never read the developer's real agy settings (its "model" names agy's current model).
+      AGY_SETTINGS: join(home, "agy-settings.json"),
+      FAKE_AGY_LOG: log,
+      FAKE_AGY_CONVS: convs,
+      FAKE_AGY_STATE: join(home, "fake-agy.count"),
+      ...extra,
+    },
   };
 }
 

@@ -15,7 +15,7 @@ export function renderReview(data) {
   }
   lines.push("", "### Findings");
   for (const f of findings) {
-    const where = f.file ? ` — \`${f.file}${f.line ? `:${f.line}` : ""}\`` : "";
+    const where = f.file ? ` (\`${f.file}${f.line ? `:${f.line}` : ""}\`)` : "";
     lines.push("", `- **[${f.severity || "?"} · ${f.category || "?"}] ${f.title || "(untitled)"}**${where}`);
     if (f.detail) lines.push(`  ${String(f.detail).trim().replace(/\n/g, "\n  ")}`);
     if (f.suggestion) lines.push(`  *Fix:* ${String(f.suggestion).trim().replace(/\n/g, "\n  ")}`);
@@ -33,13 +33,14 @@ export function structuredFrom(result) {
 }
 
 /**
- * Footer with the facts Claude and the user need: model, level, ids, denials, changes.
- * @param {object} r  { model, level, conversationId, jobId, denied, changes, continued, timedOut, status, notes }
+ * Footer with the facts Claude and the user need: model and effort, level, ids, denials, changes.
+ * @param {object} r  { modelEffort, level, conversationId, jobId, denied, changes, continued, timedOut, status, notes }
+ *                    `modelEffort` is the "model … · effort …" text from modelEffortLabel.
  */
 export function renderFooter(r) {
   const lines = [];
   const facts = [
-    r.model ? `model ${r.model}` : null,
+    r.modelEffort || null,
     r.level ? `level ${r.level}` : null,
     r.conversationId ? `conversation ${r.conversationId}` : null,
     r.jobId ? `job ${r.jobId}` : null,
@@ -49,8 +50,10 @@ export function renderFooter(r) {
   if (r.timedOut) lines.push("[agy] the run hit its time limit; the answer above may be incomplete (use --timeout or --background for longer tasks)");
   if (r.denied && r.denied.length) lines.push(`[agy] blocked by policy: ${r.denied.map((d) => d.display_name || d.action).join(", ")}`);
   if (r.continued) lines.push("[agy] agy stopped after a blocked tool call; the plugin resumed the conversation once to get the final answer");
-  if (r.changes && r.changes.length) {
-    const warn = r.level === "read" ? " — UNEXPECTED for a read-only run" : "";
+  if (r.changes === null) {
+    lines.push("[agy] could not check the workspace for changes (not a git repository, or git failed)");
+  } else if (r.changes && r.changes.length) {
+    const warn = r.level === "read" ? " (UNEXPECTED for a read-only run)" : "";
     const shown = r.changes.slice(0, 20).join(", ");
     lines.push(`[agy] files changed during the run${warn}: ${shown}${r.changes.length > 20 ? ` (+${r.changes.length - 20} more)` : ""}`);
   }

@@ -1,18 +1,21 @@
 ---
-description: Delete the agy conversations this plugin created (older than 7 days by default)
+description: Delete inactive agy conversations created by this plugin (no activity for 7 days by default)
 argument-hint: "[--older-than <7d|12h|2w>] [--all]"
-allowed-tools: Bash(node:*), AskUserQuestion
+allowed-tools: Bash(node:*), Write, AskUserQuestion
 ---
 
-Every agy run is saved as a conversation in agy's own history (about half a megabyte
-each). This removes the ones created by this plugin. Handoff conversations from
-`/agy:transfer` are kept unless `--all` is given.
+Every agy conversation the plugin opens stays in agy's own history (a few hundred KB each) until it is deleted. This deletes tracked conversations created by this plugin whose last activity in agy is older than the threshold (7 days by default; `--all` removes the age limit). Handoff conversations from `/agy:transfer`, released conversations and external conversations are never tracked or deleted.
 
-Raw arguments: $ARGUMENTS
+Raw arguments:
 
-- Preview first:
-  `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" cleanup $ARGUMENTS --dry-run`
-- If anything matches, use AskUserQuestion to confirm: say how many conversations will be
-  permanently deleted from agy's history and that this cannot be undone.
-- Only after the user confirms, run:
-  `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" cleanup $ARGUMENTS`
+$ARGUMENTS
+
+Steps:
+
+- Get a fresh input file path: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" new-input`
+- Write the raw arguments above to that path exactly as given (it may be empty).
+- Preview first (`--preview` rejects `--confirm`, so this step can never delete; it prints the exact list and a one-time confirmation token): `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" cleanup --preview --input "<path>"`
+- If the preview lists conversations with a `--confirm <token>` command:
+  - Use AskUserQuestion to confirm: say how many conversations will be permanently deleted from agy's history (mention any marked "continued outside the plugin", which can be kept with `/agy:conversations release <id>`) and that deletion cannot be undone.
+  - Only after the user confirms, run with that exact token: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" cleanup --confirm <token>`
+  - Never run `--confirm` without the user's explicit consent.

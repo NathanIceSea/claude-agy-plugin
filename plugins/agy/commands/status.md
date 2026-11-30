@@ -1,13 +1,16 @@
 ---
 description: Show agy jobs in this workspace, or one job's progress (add --wait to wait for it)
-argument-hint: "[job-id] [--wait]"
-allowed-tools: Bash(node:*)
+argument-hint: "[job-id] [--wait] [--lines <n>]"
+allowed-tools: Bash(node:*), Write
 ---
 
-Raw arguments: $ARGUMENTS
+Raw arguments:
 
-Run, with a Bash timeout of 600000 ms when `--wait` is given:
+$ARGUMENTS
 
-`node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" status $ARGUMENTS`
+Steps:
 
-A job id looks like `20261128-195112-a3f9`; pass nothing else. Show the output as a compact list.
+- Get a fresh input file path: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" new-input`
+- Write the raw arguments above to that path exactly as given (it may be empty).
+- Run it, with a Bash timeout of 600000 ms when `--wait` is given: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" status --input "<path>"`
+- Show the output as a compact list or single-job summary.
