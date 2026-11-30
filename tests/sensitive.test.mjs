@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import {
   effectivePatterns, invalidRulePathReason, isValidRulePath, makeMatcher, makePathMatcher, patternsText, scanSensitive, sensitiveRules,
 } from "../plugins/agy/scripts/lib/sensitive.mjs";
@@ -52,9 +52,9 @@ test("scan in a git repo finds tracked, untracked, ignored secrets, unignored se
     "id_rsa.pub": "p",
   });
   const s = scanSensitive(repo);
-  const rel = s.files.map((f) => f.slice(repo.length + 1).replace(/\\/g, "/")).sort();
+  const rel = s.files.map((f) => relative(repo, f).replace(/\\/g, "/")).sort();
   assert.deepEqual(rel, [".env", "config/tls.key", "id_rsa", "local/.env", "sub/.env.local"]);
-  const dirsRel = s.dirs.map((d) => d.slice(repo.length + 1).replace(/\\/g, "/")).sort();
+  const dirsRel = s.dirs.map((d) => relative(repo, d).replace(/\\/g, "/")).sort();
   assert.deepEqual(dirsRel, ["credentials", "secrets"], "both tracked and untracked secret directories produce dir rules");
 });
 
@@ -68,7 +68,7 @@ test("scan outside git walks the tree, skips heavy directories, and flags depth 
     "d1/d2/d3/d4/d5/d6/d7/d8/.env": "deep-secret",
   });
   const s = scanSensitive(dir);
-  const rel = s.files.map((f) => f.slice(dir.length + 1).replace(/\\/g, "/")).sort();
+  const rel = s.files.map((f) => relative(dir, f).replace(/\\/g, "/")).sort();
   assert.deepEqual(rel, [".env", "a/b/key.pem"]);
   assert.equal(s.truncated, true, "depth cap sets truncated");
   assert.equal(s.depthTruncated, true);

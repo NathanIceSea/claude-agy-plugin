@@ -1,6 +1,6 @@
 // Shared helpers for the test suite (not a test file itself).
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,16 +10,44 @@ export const COMPANION = join(HERE, "..", "plugins", "agy", "scripts", "agy-comp
 export const SESSION_HOOK = join(HERE, "..", "plugins", "agy", "scripts", "session-hook.mjs");
 export const FAKE_AGY = join(HERE, "fixtures", "fake-agy.mjs");
 
+/**
+ * A fresh temporary directory, named the way the file system really names it. TEMP can
+ * be an 8.3 short path on Windows (GitHub's runners use C:\Users\RUNNER~1\...) or sit
+ * behind a symlink (/var -> /private/var on macOS); git and the plugin report the real
+ * path, so tests that compare paths must start from it too.
+ */
 export function tempDir(prefix = "agy-cc-test-") {
-  return mkdtempSync(join(tmpdir(), prefix));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
+  created.push(dir);
+  return dir;
 }
 
-/** Env without git repository-redirection variables that can hijack temporary repos. */
+// Every test file runs in its own process; remove its temporary directories when it exits.
+// Set AGY_CC_KEEP_TEST_DIRS=1 to keep them for debugging a failure.
+const created = [];
+process.on("exit", () => {
+  if (process.env.AGY_CC_KEEP_TEST_DIRS === "1") return;
+  for (const dir of created) {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 2 }); } catch {}
+  }
+});
+
+// An empty git configuration, so the developer's global and system settings (hooks,
+// autocrlf, signing, default branch...) cannot change what the tests observe.
+const EMPTY_GITCONFIG = join(tempDir("agy-cc-gitconfig-"), "gitconfig");
+writeFileSync(EMPTY_GITCONFIG, "");
+
+/**
+ * Env for git in tests: without repository-redirection variables that can hijack the
+ * temporary repos, and with the user's global and system git configuration switched off.
+ */
 export function cleanGitEnv(base = process.env) {
   const env = { ...base };
   for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) {
     delete env[k];
   }
+  env.GIT_CONFIG_GLOBAL = EMPTY_GITCONFIG;
+  env.GIT_CONFIG_NOSYSTEM = "1";
   return env;
 }
 
