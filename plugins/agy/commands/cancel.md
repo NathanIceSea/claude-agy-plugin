@@ -1,14 +1,16 @@
 ---
-description: Cancel running agy (Antigravity/Gemini) jobs
-argument-hint: "[job id, or blank for all running]"
-allowed-tools: Bash(node:*)
+description: Cancel a running agy job (pass a job id, or --all to cancel every running job in this workspace)
+argument-hint: "[job-id | --all]"
+allowed-tools: Bash(node:*), Write
 ---
 
-Cancel a running agy job. If a job id is given, verify it matches
-`^\d{8}_\d{6}_\d{4}$` first (else refuse).
+Raw arguments:
 
-```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" cancel <validated-id-or-empty>
-```
+$ARGUMENTS
 
-Kills only the targeted job's process tree (by stored PID). Present the confirmation.
+Steps:
+
+- Get a fresh input file path: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" new-input`
+- Write the raw arguments above to that path exactly as given (it may be empty).
+- Run it: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" cancel --input "<path>"`
+- Report what was asked to stop or cancelled (with no arguments, this lists active jobs without cancelling them).

@@ -1,10 +1,13 @@
 {
   "name": "claude-agy-plugin",
-  "version": "2.5.1",
+  "version": "3.0.0",
   "private": true,
-  "description": "Use Google Antigravity (Gemini) from Claude Code — agy counterpart to codex. Drives agy via ConPTY (node-pty).",
+  "description": "Claude Code plugin that drives the Google Antigravity CLI (agy) as a second model.",
   "type": "module",
-  "dependencies": { "node-pty": "^1.0.0" },
-  "scripts": { "test": "node tests/clean-output.test.mjs" },
+  "engines": { "node": ">=18.18" },
+  "scripts": {
+    "test": "node tests/run-tests.mjs",
+    "smoke": "node tests/smoke/agy-smoke.mjs"
+  },
   "license": "MIT"
 }

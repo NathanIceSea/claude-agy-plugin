@@ -1,0 +1,172 @@
+#!/usr/bin/env node
+// A stand-in for the agy CLI used by the test suite (AGY_BIN may point at a .mjs file).
+// It records every invocation to $FAKE_AGY_LOG (one JSON object per line), maintains a
+// lightweight fake conversation store in $FAKE_AGY_CONVS, and answers according to
+// $FAKE_AGY_SCENARIO:
+//   ok                plain answer
+//   review            structured review output
+//   softdeny          first run: empty answer + denied_actions; a --conversation run then answers
+//   softdeny-fail     first run: empty answer + denied_actions; resume fails with exit 1 / no result
+//   transient         first run fails with "empty conversation id"; later runs answer
+//   slow              answers after a short delay (background jobs)
+//   hang              waits 30s without finishing (cancel tests)
+//   timeout           exits with code 3 after emitting partial text + result
+//   timeout-no-result exits with code 3 after emitting streamed text_delta and NO result event
+//   epipe             exits immediately with code 1 without reading stdin
+//   probe-ok          runs run_command with output AGY_SANDBOX_OK
+//   probe-fake        replies AGY_SANDBOX_OK without running run_command
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+
+const args = process.argv.slice(2);
+const scenario = process.env.FAKE_AGY_SCENARIO || "ok";
+const record = (obj) => { if (process.env.FAKE_AGY_LOG) appendFileSync(process.env.FAKE_AGY_LOG, JSON.stringify(obj) + "\n"); };
+
+const convsPath = process.env.FAKE_AGY_CONVS;
+const loadConvs = () => {
+  if (!convsPath || !existsSync(convsPath)) return {};
+  try { return JSON.parse(readFileSync(convsPath, "utf8")); } catch { return {}; }
+};
+const saveConvs = (m) => { if (convsPath) writeFileSync(convsPath, JSON.stringify(m, null, 2)); };
+const fmtDate = (ms) => {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+};
+
+if (args[0] === "--version") { console.log("1.5.19"); process.exit(0); }
+
+if (args[0] === "models") {
+  if (process.env.FAKE_AGY_MODELS_FAIL === "1") {
+    process.stderr.write("error: authentication required\n");
+    process.exit(1);
+  }
+  process.stderr.write("Fetching available models...\n");
+  console.log([
+    "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+    "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)",
+    "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)",
+    "gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)",
+    "claude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)",
+  ].join("\n"));
+  process.exit(0);
+}
+
+if (args[0] === "conversations") {
+  record({ args });
+  if (args[1] === "list") {
+    if (process.env.FAKE_AGY_LIST_FAIL === "1") { process.stderr.write("list failed\n"); process.exit(1); }
+    const m = loadConvs();
+    const entries = Object.values(m);
+    if (!entries.length) { console.log("No saved conversations."); process.exit(0); }
+    console.log("ID                                    SIZE     MODIFIED          STATUS  TITLE");
+    for (const c of entries) {
+      console.log(`${c.id}  ${c.size || "0.5 MB"}   ${fmtDate(c.modifiedAt)}  DONE    ${c.title || "test"}`);
+    }
+    process.exit(0);
+  }
+  if (args[1] === "clean") {
+    if (process.env.FAKE_AGY_CLEAN_FAIL === "1") { process.stderr.write("clean failed\n"); process.exit(1); }
+    const m = loadConvs();
+    for (const a of args.slice(2)) if (!a.startsWith("-")) delete m[a.toLowerCase()];
+    saveConvs(m);
+    console.log("ok");
+    process.exit(0);
+  }
+  console.log("ok");
+  process.exit(0);
+}
+
+if (args[0] === "changelog" || args[0] === "update") {
+  record({ args });
+  if (args[0] === "update" && process.env.FAKE_AGY_UPDATE_FAIL === "1") {
+    process.stderr.write("update network error\n");
+    process.exit(1);
+  }
+  process.exit(0);
+}
+
+if (scenario === "epipe") {
+  process.stderr.write("fatal: rejected before reading stdin\n");
+  process.exit(1);
+}
+
+const get = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null; };
+let prompt = get("-p");
+let viaStdin = false;
+if (args.includes("-p=")) {
+  viaStdin = true;
+  const line = readFileSync(0, "utf8").trim().split(/\r?\n/)[0];
+  prompt = JSON.parse(line).message.content;
+}
+const settingsPath = get("--settings");
+const settings = settingsPath ? JSON.parse(readFileSync(settingsPath, "utf8")) : null;
+const conversation = get("--conversation");
+
+let count = 0;
+const counter = process.env.FAKE_AGY_STATE;
+if (counter) {
+  count = existsSync(counter) ? Number(readFileSync(counter, "utf8")) || 0 : 0;
+  writeFileSync(counter, String(count + 1));
+}
+record({ args, prompt, viaStdin, settings, cwd: process.cwd(), count });
+
+const defaultConv = process.env.FAKE_AGY_CONV_ID
+  || (process.env.FAKE_AGY_UNIQUE_CONV === "1"
+    ? `${String(count + 1).padStart(8, "0")}-2222-3333-4444-555555555555`
+    : "11111111-2222-3333-4444-555555555555");
+const conv = conversation || defaultConv;
+const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+const result = (r) => emit({ event: "result", result: { conversation_id: conv, status: "SUCCESS", response: "", duration_seconds: 1, num_turns: 1, ...r } });
+
+if (convsPath && scenario !== "transient") {
+  const m = loadConvs();
+  const title = String(prompt || "").split(/\r?\n/)[0].slice(0, 60);
+  m[conv.toLowerCase()] = { id: conv.toLowerCase(), size: "0.5 MB", modifiedAt: Date.now(), title };
+  saveConvs(m);
+}
+
+emit({ event: "init", conversation_id: conv, init: { ...(get("--model") ? { model: get("--model") } : {}), cwd: process.cwd(), tools: [], permission_mode: settings?.toolPermission || "request-review" } });
+
+if (scenario === "probe-ok") {
+  emit({ event: "step_update", step_update: { conversation_id: conv, step_index: 1, state: "DONE", step_type: "tool", tool_info: { name: "run_command", output: "AGY_SANDBOX_OK\n" } } });
+} else {
+  emit({ event: "step_update", step_update: { conversation_id: conv, step_index: 1, state: "DONE", step_type: "tool", tool_info: { name: "read_file", parameters: { Path: "x" } } } });
+}
+
+const finish = () => {
+  if (scenario === "review") {
+    result({ response: "{}", structured_output: { summary: "Small change.", verdict: "needs-changes", findings: [
+      { severity: "minor", category: "style", file: "a.js", line: 3, title: "Inconsistent naming", detail: "Uses snake_case.", suggestion: "Use camelCase." },
+      { severity: "critical", category: "correctness", file: "a.js", line: 1, title: "Wrong operator", detail: "Subtracts.", suggestion: "Add." },
+    ] } });
+  } else if (scenario === "softdeny" && !conversation) {
+    result({ response: "", denied_actions: [{ action: "command", display_name: "Bash" }] });
+  } else if (scenario === "softdeny") {
+    result({ response: "RESUMED_ANSWER" });
+  } else if (scenario === "softdeny-fail" && !conversation) {
+    result({ response: "", denied_actions: [{ action: "command", display_name: "Bash" }] });
+  } else if (scenario === "softdeny-fail") {
+    process.stderr.write("resume failed\n");
+    process.exit(1);
+  } else if (scenario === "transient" && count === 0) {
+    process.stderr.write("error: backend returned an empty conversation id\n");
+    emit({ event: "result", result: { conversation_id: "", status: "ERROR", response: "", error: "backend returned an empty conversation id" } });
+    process.exit(1);
+  } else if (scenario === "timeout") {
+    emit({ event: "step_update", step_update: { conversation_id: conv, step_index: 2, state: "ACTIVE", step_type: "agent_response", text_delta: "PARTIAL" } });
+    result({ response: "PARTIAL", status: "SUCCESS" });
+    process.exit(3);
+  } else if (scenario === "timeout-no-result") {
+    emit({ event: "step_update", step_update: { conversation_id: conv, step_index: 2, state: "ACTIVE", step_type: "agent_response", text_delta: "PARTIAL_STREAM" } });
+    process.exit(3);
+  } else if (scenario === "probe-ok" || scenario === "probe-fake") {
+    result({ response: "AGY_SANDBOX_OK" });
+  } else {
+    result({ response: "FAKE_ANSWER" });
+  }
+  process.exit(0);
+};
+
+if (scenario === "slow") setTimeout(finish, 1200);
+else if (scenario === "hang") setTimeout(finish, 30000);
+else finish();

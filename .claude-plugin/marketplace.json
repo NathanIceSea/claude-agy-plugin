@@ -1,16 +1,15 @@
 {
-  "name": "shuo-agy",
-  "owner": { "name": "Shuo" },
+  "name": "agy-cc",
+  "owner": { "name": "NathanIceSea" },
   "metadata": {
-    "description": "Use Google Antigravity from Claude Code — run Gemini, Claude, or GPT-OSS models as a second opinion, review your diff, or delegate tasks. The agy counterpart to the codex plugin; drives agy via a synthesized console (node-pty).",
-    "version": "2.5.1"
+    "description": "Use Google Antigravity (the agy CLI) from Claude Code as a second model: independent plans, reviews, research, delegated edits and session handoff, with per-run access levels enforced through agy settings.",
+    "version": "3.0.0"
   },
   "plugins": [
     {
       "name": "agy",
-      "description": "Second opinions, code review, and delegated tasks via the agy CLI — pick any model agy offers (Gemini / Claude / GPT-OSS).",
-      "version": "2.5.1",
-      "author": { "name": "Shuo" },
+      "description": "Second opinions, independent plans, code review, research, delegated edits and session handoff via the agy CLI, with read, write and auto access levels.",
+      "author": { "name": "NathanIceSea" },
       "source": "./plugins/agy"
     }
   ]

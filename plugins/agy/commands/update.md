@@ -1,16 +1,11 @@
 ---
-description: Update the agy (Antigravity/Gemini) CLI to the latest version
+description: Update the agy CLI (Google Antigravity) and refresh the model list
 argument-hint: ""
 allowed-tools: Bash(node:*)
 ---
 
-Update the local agy CLI (runs `agy update`). After updating, the cached model list is
-cleared automatically so `/agy:models` re-scrapes the (possibly changed) model lineup.
+Run, with a Bash timeout of 600000 ms:
 
-```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" update
-```
+`node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" update`
 
-Report the before → after version. If the version changed, mention that `/agy:models`
-will re-scrape on next run. If it failed (network/permission), suggest running
-`agy update` directly in a terminal.
+Report the version change and, when shown, the notable recent changes.

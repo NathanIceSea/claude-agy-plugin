@@ -1,24 +1,22 @@
 ---
-description: Ask Google Antigravity (Gemini) to research a question and synthesize an answer
-argument-hint: "[research question]"
+description: Have agy (Google Antigravity) research a question with web search and return a sourced answer
+argument-hint: "[--write|--auto] [--model <m>] [--effort <e>] [--resume [id]] [--background] <question>"
 allowed-tools: Bash(node:*), Write
 ---
 
-Have agy (Gemini) research a question; return a synthesized answer.
+Have agy research a question.
 
-Question:
+Raw arguments:
+
 $ARGUMENTS
 
 Steps:
-1. If empty, ask what to research.
-2. **Injection-safe**: `Write` the question to a UNIQUE temp file
-   `${TMPDIR:-/tmp}/agy_prompt_<unique>.txt` (Windows `%TEMP%\...`), then:
 
-```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" research < "$TMPDIR/agy_prompt_<unique>.txt"
-rm -f "$TMPDIR/agy_prompt_<unique>.txt"
-```
-   (Windows: `%TEMP%\...` then `del`.)
-3. Present the answer, attributed to agy/Gemini; treat as a second opinion.
+- If the arguments hold no question, ask the user what to research before going on.
+- Get a fresh input file path: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" new-input`
+- Write the raw arguments above to that path exactly as given, flags included.
+- Run it, with a Bash timeout of 600000 ms: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" research --input "<path>"`
+- If `--background` was used and a job id was returned, show the job id and the `/agy:status` and `/agy:result` commands.
+- Otherwise show the output to the user as it is, attributed to agy. Treat its claims as leads: check the sources before relying on them.
 
-Permissions: read-only by default.
+Never add `--write`, `--auto` or `--allow-unprotected-git` yourself; only the user chooses them.

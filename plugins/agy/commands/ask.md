@@ -1,26 +1,22 @@
 ---
-description: Ask Google Antigravity (Gemini) a one-shot question and return its answer
-argument-hint: "[--write] [your question]"
+description: Ask agy (Google Antigravity) a question and return its answer (read-only by default)
+argument-hint: "[--write|--auto] [--model <m>] [--effort <e>] [--resume [id]] [--background] <question>"
 allowed-tools: Bash(node:*), Write
 ---
 
-Ask agy (Gemini) a question; return its answer verbatim.
+Ask agy a one-shot question.
 
-User's question:
+Raw arguments:
+
 $ARGUMENTS
 
 Steps:
-1. If empty, ask the user what to ask. Otherwise proceed.
-2. **Injection-safe**: use `Write` to save the exact question to a UNIQUE temp file
-   `${TMPDIR:-/tmp}/agy_prompt_<unique>.txt` (Windows `%TEMP%\agy_prompt_<unique>.txt`),
-   never a fixed name. Pipe via stdin, then delete:
 
-```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" ask < "$TMPDIR/agy_prompt_<unique>.txt"
-rm -f "$TMPDIR/agy_prompt_<unique>.txt"
-```
-   (Windows: same with `%TEMP%\...` then `del "%TEMP%\agy_prompt_<unique>.txt"`.)
-3. Return agy's answer (attribute to agy/Gemini; don't rewrite).
-4. Non-zero exit → suggest `/agy:setup`. Don't loop-retry.
+- If the arguments hold no question, ask the user what to ask agy before going on.
+- Get a fresh input file path: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" new-input`
+- Write the raw arguments above to that path exactly as given, flags included. Do not rephrase them.
+- Run it, with a Bash timeout of 600000 ms: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" ask --input "<path>"`
+- If `--background` was used and a job id was returned, show the job id and the `/agy:status` and `/agy:result` commands.
+- Otherwise show the output to the user as it is, attributed to agy. It is a second opinion: do not act on it unless the user asks.
 
-Permissions: read-only by default; append `--write` before the `<` to allow edits.
+Never add `--write`, `--auto` or `--allow-unprotected-git` yourself; only the user chooses them.

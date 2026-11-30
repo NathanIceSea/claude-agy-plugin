@@ -1,25 +1,25 @@
 ---
-description: Delegate a task/fix to Google Antigravity (Gemini); agy may edit files
-argument-hint: "[--read-only] [what agy should do]"
-allowed-tools: Bash(node:*), Write
+description: Delegate a task to agy (Google Antigravity); it edits files in this workspace (write level by default)
+argument-hint: "[--read|--auto] [--model <m>] [--effort <e>] [--resume [id]] [--background] <task>"
+allowed-tools: Bash(node:*), Bash(git:*), Write, AskUserQuestion
 ---
 
-Delegate work to agy (Gemini). WRITE-capable: agy may edit files.
+Delegate work to agy. At the default write level agy edits files inside this workspace and runs commands in its sandbox; it cannot commit, push, write to `.git`, or touch anything outside the workspace. `--auto` hands approval to agy's own safety checks (wider: it allows MCP tools, leaves local git operations to agy's own sandbox and safety checks, and may write outside the workspace, while still blocking push and publishing commands). `--read` asks for advice only.
 
-Raw request:
+Raw arguments:
+
 $ARGUMENTS
 
 Steps:
-1. If empty, ask what agy should do.
-2. **Injection-safe**: `Write` the task to a UNIQUE temp file
-   `${TMPDIR:-/tmp}/agy_prompt_<unique>.txt` (Windows `%TEMP%\...`). Never fixed name.
-3. Run (pipe via stdin, then delete):
 
-```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" rescue < "$TMPDIR/agy_prompt_<unique>.txt"
-rm -f "$TMPDIR/agy_prompt_<unique>.txt"
-```
-   (Windows: `%TEMP%\...` then `del`.)
-4. Review agy's edits with `git diff` before relying on them; commit first so you can revert.
+- If the arguments hold no task, ask the user what agy should do before going on.
+- If there are uncommitted changes, mention that agy's edits will mix with them, so the user can commit or stash first.
+- Get a fresh input file path: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" new-input`
+- Write the raw arguments above to that path exactly as given, flags included.
+- Run it, with a Bash timeout of 600000 ms: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" rescue --input "<path>"`
+- If it stops with a `.git` write-protection warning, ask the user before continuing; if they agree, create a fresh input file with `new-input`, write `--allow-unprotected-git` plus the original arguments, and re-run.
+- If `--background` was used and a job id was returned, show the started job id and stop here; check `git --no-optional-locks status` and `git --no-optional-locks diff` only after the job finishes (`/agy:status <id>` and `/agy:result <id>`).
+- Otherwise show agy's report to the user as it is, attributed to agy.
+- Then check the actual changes with `git --no-optional-locks status` and `git --no-optional-locks diff`, and tell the user what agy changed and anything that looks wrong. Do not commit unless the user asks.
 
-Permissions: write-capable by default; append `--read-only` before the `<` for advice-only.
+Never add `--auto` or `--allow-unprotected-git` yourself; only the user chooses them.

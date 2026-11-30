@@ -1,179 +1,193 @@
-# agy — Google Antigravity for Claude Code
+# agy-cc: Google Antigravity for Claude Code
 
-[English](README.md) · [繁體中文](README.zh-TW.md) · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [हिन्दी](README.hi.md) · [العربية](README.ar.md) · [Português](README.pt-BR.md) · [Русский](README.ru.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [한국어](README.ko.md) · [Italiano](README.it.md) · [Türkçe](README.tr.md) · [Tiếng Việt](README.vi.md) · [Bahasa Indonesia](README.id.md) · [Polski](README.pl.md) · [Nederlands](README.nl.md) · [ไทย](README.th.md) · [Українська](README.uk.md)
+[English](README.md) · [简体中文](README.zh-CN.md)
 
-Use the **agy CLI** (Google Antigravity) as a second model inside Claude Code — the
-`agy` counterpart to the `codex` plugin. Ask questions, get second opinions, review your
-diff, or delegate write-capable tasks, all without leaving Claude Code.
+Use the **agy CLI** (Google Antigravity) as a second model inside Claude Code: get an independent plan for the task at hand, a code review, a sourced research answer, a delegated edit, or hand the work over to agy.
 
-What makes it interesting: **agy can run Gemini, Claude, *and* GPT-OSS models** behind a
-single CLI and account. This plugin surfaces that — pick any of them per call, or set a
-default, straight from Claude Code.
+> **Unofficial.** A community plugin, not affiliated with or endorsed by Google or Anthropic. It began as a fork of [alieuidsh/claude-agy-plugin](https://github.com/alieuidsh/claude-agy-plugin).
 
-> ⚠️ **Unofficial.** This is a community plugin, not affiliated with or endorsed by
-> Google or Anthropic. "Antigravity", "Gemini", "Claude", and "Codex" belong to their
-> respective owners.
+## How it works
 
----
+When you run an `/agy:*` command in Claude Code, the plugin has agy carry out one **job** in headless mode: agy reads the code, runs commands or searches the web as needed, answers, and exits. The answer goes back to Claude, which relays it or continues from it. The plugin never opens interactive agy.
 
-## What you get
+Every job runs at one of three **access levels** (levels for short): read, write or auto. The level decides whether agy may change files and run commands that change things. The plugin turns the level into an agy permission configuration that applies to that job only and is never written back to your agy settings, and it states the same limits to agy in a **session policy** at the top of the prompt.
 
-| Command | What it does |
-|---|---|
-| `/agy:ask` | Ask agy a one-shot question (read-only by default) |
-| `/agy:research` | Ask agy to research and synthesize an answer |
-| `/agy:rescue` | Delegate a task/fix — **agy may edit files** |
-| `/agy:review` | agy reviews your local git diff (read-only) |
-| `/agy:adversarial-review` | Ruthless adversarial review of your diff (read-only) |
-| `/agy:model` | Show or set the **default** model |
-| `/agy:models` | List **all** models your account can use (Gemini / Claude / GPT-OSS) |
-| `/agy:update` | Update the agy CLI; refreshes the model list |
-| `/agy:setup` | Health-check the integration |
-| `/agy:install` | Install the agy CLI (asks first) |
-| `/agy:status` `/agy:result` `/agy:cancel` | Manage background jobs |
+agy works only inside the **workspace**: the root of the Git repository that contains the current directory, or the current directory itself outside a Git repository.
 
----
+Everything agy reads is sent to Google: prompts, code, diffs, and for a handoff a copy of the Claude Code session transcript. Do not use it on material you cannot share with a third party.
 
-## Requirements
+## Before you start
 
-- **Claude Code** (this is a plugin for it)
-- **Node.js 18+** (the runtime is Node; `node-pty` is auto-installed on first run)
-- The **agy CLI** (Google Antigravity). Don't have it? Run `/agy:install` (it asks
-  first), or install manually from <https://antigravity.google>. After installing, run
-  `agy` once interactively to sign in.
-
-Tested on **Windows** and **Linux** (x86_64). macOS should work (same code paths) but is
-untested. See *Platform notes* below for the Linux/SSH caveat.
-
----
+- Claude Code with plugin support.
+- Node.js 18.18 or later. The plugin has no dependencies.
+- The agy CLI, version 1.5.7 or later, signed in. If it is missing, `/agy:install` runs Google's official installer after asking; afterwards run `agy` once in a terminal to sign in.
+- agy's terminal sandbox, needed for terminal commands inside a job and for the auto level: Windows 11 24H2 with the August 2026 update or later, macOS, or Linux outside restricted containers. Without a sandbox, read and write jobs cannot run terminal commands, and the auto level is unavailable.
 
 ## Install
 
-> **Don't see the `/plugin` command?** Your Claude Code is too old — `/plugin` needs a
-> recent version (2.1.143+). Update Claude Code first (Store app: update via Microsoft
-> Store / App store; CLI: `claude update`), then restart it. Being able to use a new
-> *model* like Opus 4.8 does **not** mean your app is up to date — models come from the
-> server, the `/plugin` feature comes from the app.
-
-**Step 1 — add the marketplace and install** (in Claude Code):
-
-```bash
-/plugin marketplace add alieuidsh/claude-agy-plugin
-/plugin install agy@shuo-agy
+```text
+/plugin marketplace add NathanIceSea/claude-agy-plugin
+/plugin install agy@agy-cc
+/reload-plugins
+/agy:setup
 ```
 
-**Step 2 — make the commands appear. ⚠️ This step is required, and it's where people get
-stuck.** Newly installed commands do **not** show up until you reload or restart:
+`/agy:setup` checks Node.js, agy's version and sign-in, whether the sandbox is available, and which model runs without `--model` will use; `--probe` confirms the sandbox with one real run. If the commands do not appear after `/reload-plugins`, restart Claude Code.
 
-- Run **`/reload-plugins`**, **and**
-- if the `/agy:*` commands still don't appear (or after a plugin *update*),
-  **fully quit and reopen Claude Code** (close the window/app completely, not just the
-  tab). A reload alone sometimes isn't enough for brand-new command files.
+## First steps
 
-**Step 3 — health-check:**
+A few typical uses:
 
-```bash
-/agy:setup     # verifies agy + node-pty + auth; auto-installs node-pty on first run
+```text
+/agy:ask Where does this repository invalidate its cache?
+/agy:plan
+/agy:research What are the trade-offs between Node's built-in test runner and Vitest?
+/agy:review --base main
+/agy:rescue Fix the add() bug in calc.js and verify with npm test
+/agy:transfer
 ```
 
-The very first `/agy:*` call takes ~15–20s (one-time node-pty install + first model-list
-scrape). That's normal — it's cached after that, later calls are fast.
+`/agy:plan` and `/agy:transfer` need no arguments: Claude writes a brief from the conversation and hands it to agy. A plan brief states only the goal, constraints and acceptance criteria, never Claude's own approach, and Claude compares the two plans side by side once agy answers. A handoff brief describes where the work stands; agy reads it with the session transcript, restates its understanding, and gives you a command to continue the conversation in a terminal.
 
-The first command that drives agy may take ~15–20s (one-time node-pty install + a model
-list scrape, both cached afterward).
+Options go before the request text, for example `/agy:rescue --auto Fix calc.js and commit`.
 
----
+Each job first prints a **start line** with the model, effort and level it will use:
 
-## How it works (and why)
-
-agy 1.0.x **only produces output when it detects a real console (TTY)** — a plain
-headless `spawn()` yields nothing. So this plugin drives agy inside a **synthesized
-console (ConPTY) via `node-pty`**, reads its output, strips ANSI/BOM, and returns the
-answer. `node-pty` ships prebuilt binaries for common Node/OS combos and is installed
-automatically on first use (no C++ toolchain needed in the normal case).
-
-The model list is scraped live from agy's interactive `/model` menu and cached, keyed on
-the agy binary's fingerprint — it re-scrapes automatically when agy updates.
-
----
-
-## Choosing a model
-
-agy has **no `--model` CLI flag**, so this plugin selects a model by briefly and safely
-rewriting `~/.gemini/antigravity-cli/settings.json`, then restoring it. This is done
-under a lock and is **crash-safe** — your settings are never left corrupted, even if a
-run is killed mid-flight (the original is persisted and recovered by the next run).
-
-```bash
-/agy:models                                  # see everything your account can run
-/agy:model                                   # show the current default
-/agy:model pro                               # set default to the strongest Gemini Pro
-/agy:model flash                             # set default to Gemini Flash (fast, cheap)
-/agy:model "Claude Opus 4.6 (Thinking)"      # default to a Claude model
-/agy:ask --model flash  your question        # one-off override (doesn't change default)
+```text
+[agy] starting ask · model agy's current model (Gemini 4 Neon (XHigh)) · effort xhigh · level read
 ```
 
-- **Aliases** (`pro`, `flash`, plus `pro-low`, `flash-medium`, …) are **Gemini-only** and
-  track the live list, so `pro`/`flash` follow the newest Gemini tier automatically.
-- **Claude / GPT-OSS** models need the **full label** — copy it from `/agy:models`.
-- The default is saved to `~/.agy-jobs/config.json` — instant, persists across sessions,
-  no terminal restart. A per-call `--model` always wins over the default.
-- Every run reports the model **actually used** (read from agy's own log, not the model's
-  self-report — models are unreliable at naming themselves).
+The answer is followed by **info lines** starting with `[agy]`. The first names the model and effort, the level, and the conversation and job ids; when relevant, more lines list blocked actions, files changed during the job (flagged when a read job changed anything), and notable conditions such as an unavailable sandbox or a secret-file scan that hit its limit.
 
----
+## Commands
 
-## Permissions
+| Command | What it does | Default level |
+|---|---|---|
+| `/agy:ask` | One-shot question | read |
+| `/agy:plan` | Independent plan for the current task, compared with Claude's | read |
+| `/agy:research` | Research with web search, answer with sources | read |
+| `/agy:review` | Review uncommitted changes (staged, unstaged and untracked files), or a branch with `--base <ref>` | read, cannot be raised |
+| `/agy:adversarial-review` | Challenge the design, assumptions and failure modes; same scope as review | read, cannot be raised |
+| `/agy:rescue` | Delegate a change; agy edits files in the workspace | write |
+| `/agy:transfer` | Hand the current work over to agy and continue with it in a terminal | read for the first turn, cannot be raised |
+| `/agy:status` `/agy:result` `/agy:cancel` | Check, fetch or stop background jobs | - |
+| `/agy:conversations` `/agy:cleanup` | Inspect, release or delete the agy conversations the plugin created | - |
+| `/agy:models` `/agy:model` | Models on your account; the default model | - |
+| `/agy:setup` `/agy:install` `/agy:update` | Health check, install agy, update agy | - |
 
-- `ask` / `research` are **read-only** by default; add `--write` to allow edits.
-- `rescue` is **write-capable** by default; add `--read-only` for advice only.
-- `review` / `adversarial-review` are **always read-only** — use `/agy:rescue` to act on
-  findings.
-- Read-only runs pass agy's `--sandbox` (terminal restrictions): agy can still read and
-  analyze files, but system/terminal side-effects are blocked.
+### Common options
 
----
+| Option | Effect |
+|---|---|
+| `--read` `--write` `--auto` | Run at another access level; see "Access levels". Review and handoff accept read only. |
+| `--model <model>` `--effort <effort>` | Choose the model and reasoning effort; see "Models". |
+| `--resume [conversation-id\|job-id]` | Continue an existing agy conversation; see "Follow-ups, handoff and cleanup". Not for handoff. |
+| `--background` `--foreground` | Run in the background, for long jobs. Handoff runs in the background by default, and `--foreground` makes it wait instead. |
+| `--timeout <seconds>` | Job time limit, at least 20 s; at most 540 s in the foreground, one hour by default and six hours at most in the background. |
+| `--allow-sensitive` `--protect-sensitive` | Lift or apply the secret-file block; see "Secret files". |
+| `--base <ref>` | The branch or commit a review compares against. |
+| `--source <transcript>` | The Claude Code session transcript a handoff uses. |
+| `--allow-unprotected-git` | Proceed at the write level although `.git` cannot be protected; see "Access levels". |
 
-## Platform notes
+## Access levels
 
-- **Windows / Linux** — fully tested (model switching, scrape, crash-safe restore all work).
-- **Linux + SSH gotcha**: agy stores its login in the desktop keyring when you sign in at
-  a graphical session, but switches to file-based tokens when it detects an SSH session
-  (`SSH_CONNECTION`). The two don't share state, so running the plugin **over a bare SSH
-  connection** can hit "Authentication required" even though you're logged in on the
-  desktop. Fixes: sign in *within* the SSH session, **or** run inside a `tmux`/`screen`
-  session that was started from the desktop (no `SSH_CONNECTION` in its environment) —
-  then agy reads the desktop login normally. This is an agy CLI behavior, not a plugin bug.
+| | read | write | auto |
+|---|---|---|---|
+| Change files in the workspace | no | yes, except `.git` | yes, possibly outside the workspace too |
+| Run terminal commands | yes, in the sandbox, but commands cannot write files | yes, in the sandbox | yes; agy's safety checks may also let a command run outside the sandbox |
+| Local git writes (commit, switch branch, …) | no | no | not blocked by the plugin; left to agy's own sandbox and safety checks |
+| Push and publish | no | no | no |
+| Web and browser | yes | yes | yes |
+| MCP tools | no | no | yes |
+| Read secret files on disk | no by default | yes by default | yes by default |
 
----
+According to agy's documentation, commands run in the sandbox at the write and auto levels can write the workspace; the agy CLI currently does not do this on some platforms, see "Troubleshooting".
 
-## ⚠️ Privacy — read this
+**Choosing a level:**
+- **read** is for questions, plans, research, reviews and the first turn of a handoff. agy can read code, run commands that change nothing, and use the web, but cannot change anything; when a task calls for changes, it describes them in its answer.
+- **write** is for letting agy change code. It edits files inside the workspace and can run tests in the sandbox; commits, branches and pushes stay with you and Claude.
+- **auto** is for when you explicitly want agy to finish on its own, local commits included. agy's own safety checks decide what runs; it may write outside the workspace and may run commands outside the sandbox. The plugin only blocks pushing and publishing.
 
-agy sends your prompts (and, for `review`, your code diff) to **Google's servers**. Do
-**not** use it on secrets, credentials, private keys, or confidential / unpublished work
-you can't share with a third party. Treat it like any other cloud AI service.
+Only you raise the level. Claude does not add `--write` or `--auto` to get past a block; it tells you instead of retrying at a higher level.
 
----
+**Which commands are blocked:** the write level blocks local git commands that rewrite state or history (`git add`, `commit`, `pull`, `fetch`, `reset`, `checkout`, `switch`, `rebase`, `merge`, `cherry-pick`, `revert`, `stash`, `tag`, `clean`, `branch`) and writing to the git directory; the write and auto levels both block pushing and publishing (`git push`, `gh`, `npm`/`pnpm`/`yarn`/`cargo publish`, `twine upload`, `docker push`). These rules block direct calls; indirect execution through scripts is bounded by the sandbox and the session policy.
+
+**When `.git` cannot be protected:** if the workspace path contains glob characters such as `[` or `]`, or the git metadata lookup fails, the write level cannot write-protect the git directory. The job stops and tells you; if you agree, run it again with `--allow-unprotected-git`, or switch to `--auto`.
+
+## Secret files
+
+The plugin recognizes these files by name:
+- `.env` and `.env.*`, except examples (`.env.example`, `.env.sample`, `.env.template`, `.env.dist`, `.env.defaults`);
+- certificates and private keys: `*.pem`, `*.key`, `*.p12`, `*.pfx`;
+- SSH private keys: `id_rsa*`, `id_ecdsa*`, `id_ed25519*` (not the `*.pub` public keys);
+- everything in the secret directories `secrets/`, `.secrets/`, `credentials/`, `.credentials/`.
+
+**Whether they are blocked depends on the level.** A read job is a consultation and never needs secret values, so they are blocked by default (`--allow-sensitive` lifts it). Write and auto jobs run the project's tests and builds, which often read `.env`; a block would make those tools fail, so secrets are readable by default (`--protect-sensitive` blocks them).
+
+To add or remove patterns, edit `~/.agy-cc/config.json`:
+
+```json
+{ "sensitive": { "add": ["*.secret"], "remove": ["*.key"], "exclude": [".env.ci"] } }
+```
+
+The block does not reach two places: a secret file already staged with `git add` or committed lives on in git history and stays readable through git commands, which only the session policy asks agy not to do; and at the auto level, a command agy lets run outside the sandbox is not bound by the block. Paths containing glob or newline characters cannot become block rules, and very deep files outside a Git repository may be missed; the info lines say when a scan hits its limit.
+
+## Models
+
+Without `--model`, a job uses the default set with `/agy:model`; without one, agy uses its current model, the one selected in agy's own interactive CLI. agy records that choice in its settings file and the plugin reads the name from there; if none was ever selected, the plugin can only show it as `agy's current model`. The start line and the info lines name the model and effort actually used.
+
+To choose another model:
+- `/agy:models` lists what your account can use;
+- `--model` accepts a slug (`gemini-4-hydrogen-high`), a label (`"Gemini 4 Hydrogen (High)"`) or a family alias (`hydrogen`, `neon`, `carbon`, `flash`, `pro`, `orchestrator`, `sonnet`, `opus`, `gpt-oss`), which picks the newest matching family on your account;
+- a slug that ends in a tier already fixes the effort; with `--effort` the plugin switches to the matching tier;
+- `/agy:model <model> [--effort <effort>]` sets the default, and `/agy:model default` goes back to agy's current model.
+
+## Follow-ups, handoff and cleanup
+
+Three things are involved. A **Claude Code session** is your session with Claude. A **job** is one run of a command that makes agy work, such as `/agy:ask` or `/agy:rescue`. An **agy conversation** is agy's own saved history, typically a few hundred KB each, which the plugin deletes only when you confirm a cleanup. One Claude Code session can start many jobs, and each job is one turn in an agy conversation: by default every job opens a new agy conversation, and with `--resume` it continues an existing one. The plugin's SessionStart hook tells it which Claude Code session is current, so jobs and agy conversations are filed under the session that made them.
+
+**Follow-ups:** a bare `--resume` continues the agy conversation of the latest job in the current Claude Code session. If this session has none, the job stops; find a conversation from another session with `/agy:conversations --workspace` and pass it as `--resume <conversation-id>`. When the plugin cannot tell the Claude Code session (the hook has not run), it uses the newest agy conversation in the workspace. You can also pass a conversation UUID or a job id. The session policy is sent again on every turn, so a follow-up runs at the level of the command that continues it.
+
+**Handoff:** `/agy:transfer` opens a new agy conversation and gives you an `agy --conversation …` command to continue in a terminal. Reading a whole transcript can take a while, so a handoff runs in the background by default: Claude waits for it and shows the result, or you fetch it later with `/agy:result <id>`; `--foreground` waits in the foreground instead (at most 9 minutes). The session policy covers only the first turn; afterwards your own agy settings apply, and the plugin neither tracks nor cleans up that agy conversation.
+
+**Managing and cleaning up:** the conversation ledger records only the agy conversations the plugin opened, not handoffs or external conversations continued by UUID. `/agy:conversations` lists those of the current Claude Code session (widen with `--session <id>`, `--workspace`, `--all`); `show <id>` shows details, `release <id>` hands one back to you (it stays in agy, the plugin stops managing it), and `clean …` deletes. `/agy:cleanup` deletes agy conversations with no activity for 7 days by agy's own last-activity time (`--older-than` or `--all` to change that). Every deletion is previewed first and needs a one-time confirmation token.
+
+**Foreground and background:** a foreground job runs for at most 9 minutes from start (Claude Code stops a command after 10 minutes) and keeps any partial answer on timeout. For long work add `--background`, then use `/agy:status <id>` (`--wait` to block), `/agy:result <id>` or `/agy:cancel <id>` (`--all` stops every running job in this workspace).
+
+## Local data
+
+- The plugin keeps a jobs directory `jobs/` and the conversation ledger `conversations.json` under `~/.agy-cc/` (change it with `AGY_CC_HOME`). Each job's directory holds its generated settings, full prompt, progress log, answer, and for a handoff the copied session transcript; the latest 50 finished jobs are kept per workspace.
+- `/agy:cleanup` and `/agy:conversations clean` delete agy's conversations only, never the local job records.
+- The SessionStart hook is silent: it only puts the current Claude Code session id and transcript path into environment variables for conversation filing and `/agy:transfer`, and adds nothing to the conversation.
 
 ## Troubleshooting
 
-- **`/plugin` command not found** → your Claude Code is too old (below 2.1.143). Update
-  the app and restart it (see [Install](#install)). Being able to use a new *model* does
-  not mean the app is up to date.
-- **Installed, but the `/agy:*` commands don't show up** → run **`/reload-plugins`**; if
-  they still don't appear, **fully quit and reopen** Claude Code. New command files need a
-  reload/restart to load.
-- **`/agy:setup` says `agy binary: NOT FOUND`** → run `/agy:install`, or set the
-  `AGY_BIN` environment variable to the agy executable's path.
-- **`node-pty: UNAVAILABLE`** → the one-time auto-install failed; ensure Node.js + npm
-  are on PATH and you have network, then re-run `/agy:setup`.
-- **No answer / auth error** → run `agy` once interactively in a terminal to sign in.
-- **Model list looks stale after an agy update** → `/agy:models --refresh` or `/agy:update`.
+- **No answer, `blocked by policy`**: an action needed an approval nobody can give in headless mode, so agy ended the turn. The plugin resumes the conversation once if time remains; if it still fails, the info lines name the blocked action.
+- **`sandbox configuration error`**: agy met a permission rule it could not use. Report it with the job id.
+- **Test runners fail with `EPERM` or `access denied` in a read job**: blocked secret files are unreadable at the filesystem level, which breaks tools that scan whole directories. Use `--allow-sensitive` if acceptable, or run the specific test file.
+- **Commands that write files fail with `EPERM`, `Access is denied` or `Read-only file system` at the write or auto level**: agy documents that sandboxed commands can write the workspace, but the agy CLI currently mounts it read-only on Linux headless runs ([google-antigravity/antigravity-cli#1305](https://github.com/google-antigravity/antigravity-cli/issues/1305), confirmed as a bug by the maintainers) and on Windows (seen with 1.5.20). agy's edits still land; steps that write through a command (installing dependencies, builds, formatters that write back) come back undone, so run them yourself or let Claude run them. The per-platform details are under [Known limitations](docs/design.md#known-limitations) in the design notes.
+- **Commands fail with `EPERM` on parent directories**: the Windows sandbox cannot see some folders under your user profile (for example `AppData`). Keep projects elsewhere.
+- **Intermittent `empty conversation id` on Windows**: a known agy issue; the plugin retries up to twice within the job's time limit.
+- **A console window flashes briefly when a job starts on Windows**: agy's own background updater causes it. On the first agy start more than 15 minutes after its last update check, agy launches an updater that runs `agy --version` in a new console window ([google-antigravity/antigravity-cli#1866](https://github.com/google-antigravity/antigravity-cli/issues/1866)). The plugin starts every process with a hidden window but cannot reach this one; it does not affect the job and appears at most once every 15 minutes.
 
-Don't loop-retry on failure — fix the underlying cause (auth, install, network).
+## Development
 
----
+```bash
+# Unit and end-to-end tests against a fake agy (no quota)
+npm test
+
+# Smoke test against the real agy (spends quota)
+# Git Bash / POSIX:
+AGY_SMOKE=1 npm run smoke
+```
+
+```powershell
+# Smoke test in Windows PowerShell:
+$env:AGY_SMOKE = '1'; npm run smoke
+```
+
+The design and implementation details are in [docs/design.md](docs/design.md).
 
 ## License
 
-MIT. Unofficial; not affiliated with Google or Anthropic.
+MIT. See [LICENSE](LICENSE).
