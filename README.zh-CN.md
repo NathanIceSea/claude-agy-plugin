@@ -20,7 +20,7 @@ agy 读到的一切都会发送给 Google，包括提示词、代码、diff，�
 
 - 支持插件的 Claude Code。
 - Node.js 18.18 或更高版本。插件没有任何依赖。
-- agy 命令行 1.5.7 或更高版本，并且已登录。还没装的话，`/agy:install` 会在征得同意后运行 Google 的官方安装脚本；装好后在终端里运行一次 `agy` 完成登录。
+- agy 命令行 1.5.23 或更高版本，并且已登录。还没装的话，`/agy:install` 会在征得同意后运行 Google 的官方安装脚本；装好后在终端里运行一次 `agy` 完成登录。
 - agy 的终端沙箱。任务里运行终端命令、以及使用自动级都需要它。支持的环境：打了 2026 年 8 月更新的 Windows 11 24H2 及以上、macOS，以及不在受限容器里的 Linux。没有沙箱时，只读级和写入级的任务不能运行终端命令，自动级不可用。
 
 ## 安装
@@ -165,7 +165,6 @@ agy 读到的一切都会发送给 Google，包括提示词、代码、diff，�
 - **没有回答，并提示 `blocked by policy`**：某个操作需要批准，但无头模式下没人能批准，agy 就结束了这一轮。剩余时间够的话，插件会自动续接一次；仍然失败时，说明行会写明被拦的是哪类操作。
 - **报 `sandbox configuration error`**：agy 遇到了一条它无法使用的权限规则。请连同任务 ID 一起反馈。
 - **只读任务里测试命令报 `EPERM` 或“访问被拒绝”**：被禁读的敏感文件在文件系统层面不可读，扫描整个目录的测试工具碰到它就会报错。可以接受的话加 `--allow-sensitive`，或者只运行具体的测试文件。
-- **写入级或自动级里，会写文件的命令报 `EPERM`、`Access is denied` 或 `Read-only file system`**：agy 的文档说沙箱里的命令可以写工作区，但 agy CLI 目前在 Linux 无头模式（[google-antigravity/antigravity-cli#1305](https://github.com/google-antigravity/antigravity-cli/issues/1305)，维护方已确认是 bug）和 Windows（实测 1.5.20）上把它设成了只读。agy 改代码不受影响；安装依赖、构建、格式化写回这类要靠命令写文件的步骤会被列为未完成，交给你或 Claude 运行即可。各平台的详细情况见设计说明（英文）的 [Known limitations](docs/design.md#known-limitations) 一节。
 - **命令访问上级目录时报 `EPERM`**：Windows 沙箱看不到用户目录下的某些文件夹（比如 `AppData`），把项目放到别处即可。
 - **Windows 上偶尔报 `empty conversation id`**：这是 agy 的已知问题，插件会在本次任务的时限内自动重试最多两次。
 - **Windows 上任务开始时闪过一个黑色控制台窗口**：这是 agy 自己的后台更新程序造成的。距上次检查更新超过 15 分钟后第一次启动 agy 时，它会另起一个更新进程，在新的控制台窗口里运行 `agy --version`（[google-antigravity/antigravity-cli#1866](https://github.com/google-antigravity/antigravity-cli/issues/1866)）。插件启动的进程都隐藏了窗口，但够不着这一个；它不影响任务，最多每 15 分钟出现一次。

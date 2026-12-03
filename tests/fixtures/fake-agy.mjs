@@ -33,7 +33,7 @@ const fmtDate = (ms) => {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 };
 
-if (args[0] === "--version") { console.log("1.5.19"); process.exit(0); }
+if (args[0] === "--version") { console.log("1.5.23"); process.exit(0); }
 
 if (args[0] === "models") {
   if (process.env.FAKE_AGY_MODELS_FAIL === "1") {
@@ -64,7 +64,7 @@ if (args[0] === "conversations") {
     const m = loadConvs();
     const entries = Object.values(m);
     if (!entries.length) { console.log("No saved conversations found."); process.exit(0); }
-    // The layout of agy 1.5.22: a summary line, a blank line, the header, then the rows.
+    // agy's layout since 1.5.22: a summary line, a blank line, the header, then the rows.
     console.log(`Saved conversations: ${entries.length} (total ${(entries.length * 0.5).toFixed(1)} MB)\n`);
     console.log("ID                                    SIZE      MODIFIED          STATUS  TITLE");
     for (const c of entries) {

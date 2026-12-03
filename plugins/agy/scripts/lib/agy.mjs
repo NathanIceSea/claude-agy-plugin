@@ -8,7 +8,8 @@ import { join, resolve as resolvePath } from "node:path";
 import { IS_WIN, findOnPath, findTaskkill, isFullyAbsolute, readState, writeState } from "./paths.mjs";
 import { cacheIsFresh, parseModels, readModelCache, writeModelCache } from "./models.mjs";
 
-export const MIN_AGY_VERSION = "1.5.7";
+/** The oldest agy the plugin supports; an older one still runs, and each run and the health check suggest updating. */
+export const MIN_AGY_VERSION = "1.5.23";
 /** Prompts longer than this go through stdin (stream-json) instead of argv. */
 export const ARGV_PROMPT_LIMIT = 16000;
 /** A run is not started (or retried) with less time than this left before its deadline. */

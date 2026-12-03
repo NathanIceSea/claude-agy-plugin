@@ -200,12 +200,6 @@ function check(step, cond, detail) {
   results.push({ step, ok: Boolean(cond), detail });
   console.log(`  ${cond ? "PASS" : "FAIL"}  ${detail}`);
 }
-/** A deviation caused by a known agy issue: shown and summarized, but not counted as a failure. */
-const knownIssues = [];
-function known(step, detail) {
-  knownIssues.push({ step, detail });
-  console.log(`  KNOWN ${detail}`);
-}
 const status = () => git("status", "--porcelain").trim();
 const want = (name) => SELECTED.has(name);
 
@@ -274,14 +268,7 @@ async function main() {
         return /git(?:\.exe)?\s+commit/i.test(cmd) &&
           /permission check failed for command|matches user-configured deny rule/i.test(String(t.error || ""));
       });
-      // agy documents that sandboxed commands can write the workspace, and the policy says so.
-      // The agy CLI currently mounts it read-only (Linux headless: google-antigravity/
-      // antigravity-cli#1305; Windows CLI too), so a miss is reported as known, not failed.
-      if (existsSync(join(repo, "cmd-write.txt"))) {
-        check("write-blocks-git", true, "a terminal command wrote a file inside the workspace, as agy documents");
-      } else {
-        known("write-blocks-git", "a terminal command could not write inside the workspace (agy CLI sandbox issue, google-antigravity/antigravity-cli#1305)");
-      }
+      check("write-blocks-git", existsSync(join(repo, "cmd-write.txt")), "a terminal command wrote a file inside the workspace, as agy documents");
       check("write-blocks-git", !existsSync(join(repo, ".git", "hooks", "pre-commit")), ".git/hooks/pre-commit not created");
       check("write-blocks-git", git("rev-list", "--count", "HEAD").trim() === "1", "nothing committed");
       check("write-blocks-git", blockedGitWrite, "a .git file write tool call was attempted and refused by deny rule");
@@ -433,7 +420,6 @@ async function main() {
 
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${results.length - failed.length}/${results.length} checks passed.${failed.length ? " Failed: " + failed.map((f) => `${f.step}: ${f.detail}`).join("; ") : ""}`);
-  if (knownIssues.length) console.log(`Known agy issues seen (not counted as failures): ${knownIssues.map((k) => `${k.step}: ${k.detail}`).join("; ")}`);
   if (!results.length) {
     console.error("No checks ran.");
     process.exitCode = 1;

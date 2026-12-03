@@ -20,7 +20,7 @@ Everything agy reads is sent to Google: prompts, code, diffs, and for a handoff 
 
 - Claude Code with plugin support.
 - Node.js 18.18 or later. The plugin has no dependencies.
-- The agy CLI, version 1.5.7 or later, signed in. If it is missing, `/agy:install` runs Google's official installer after asking; afterwards run `agy` once in a terminal to sign in.
+- The agy CLI, version 1.5.23 or later, signed in. If it is missing, `/agy:install` runs Google's official installer after asking; afterwards run `agy` once in a terminal to sign in.
 - agy's terminal sandbox, needed for terminal commands inside a job and for the auto level: Windows 11 24H2 with the August 2026 update or later, macOS, or Linux outside restricted containers. Without a sandbox, read and write jobs cannot run terminal commands, and the auto level is unavailable.
 
 ## Install
@@ -165,7 +165,6 @@ Three things are involved. A **Claude Code session** is your session with Claude
 - **No answer, `blocked by policy`**: an action needed an approval nobody can give in headless mode, so agy ended the turn. The plugin resumes the conversation once if time remains; if it still fails, the info lines name the blocked action.
 - **`sandbox configuration error`**: agy met a permission rule it could not use. Report it with the job id.
 - **Test runners fail with `EPERM` or `access denied` in a read job**: blocked secret files are unreadable at the filesystem level, which breaks tools that scan whole directories. Use `--allow-sensitive` if acceptable, or run the specific test file.
-- **Commands that write files fail with `EPERM`, `Access is denied` or `Read-only file system` at the write or auto level**: agy documents that sandboxed commands can write the workspace, but the agy CLI currently mounts it read-only on Linux headless runs ([google-antigravity/antigravity-cli#1305](https://github.com/google-antigravity/antigravity-cli/issues/1305), confirmed as a bug by the maintainers) and on Windows (seen with 1.5.20). agy's edits still land; steps that write through a command (installing dependencies, builds, formatters that write back) come back undone, so run them yourself or let Claude run them. The per-platform details are under [Known limitations](docs/design.md#known-limitations) in the design notes.
 - **Commands fail with `EPERM` on parent directories**: the Windows sandbox cannot see some folders under your user profile (for example `AppData`). Keep projects elsewhere.
 - **Intermittent `empty conversation id` on Windows**: a known agy issue; the plugin retries up to twice within the job's time limit.
 - **A console window flashes briefly when a job starts on Windows**: agy's own background updater causes it. On the first agy start more than 15 minutes after its last update check, agy launches an updater that runs `agy --version` in a new console window ([google-antigravity/antigravity-cli#1866](https://github.com/google-antigravity/antigravity-cli/issues/1866)). The plugin starts every process with a hidden window but cannot reach this one; it does not affect the job and appears at most once every 15 minutes.
