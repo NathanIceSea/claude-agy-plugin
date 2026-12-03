@@ -1,11 +1,11 @@
 // End-to-end runs of the companion against the fake agy (tests/fixtures/fake-agy.mjs).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createJob, updateJob } from "../plugins/agy/scripts/lib/jobs.mjs";
-import { encodeProjectDir } from "../plugins/agy/scripts/lib/transcript.mjs";
-import { fakeEnv, gitSync, inputFile, makeRepo, readFakeLog, runCompanion, tempDir, writeFiles } from "./helpers.mjs";
+import { COMPANION, fakeEnv, gitSync, inputFile, makeRepo, readFakeLog, runCompanion, tempDir, writeFiles } from "./helpers.mjs";
 
 const runs = (log) => readFakeLog(log).filter((r) => r.prompt !== undefined);
 
@@ -151,7 +151,7 @@ test("transient Windows error is retried", async () => {
   assert.equal(runs(log).length, 2);
 });
 
-test("timeouts preserve partial streamed text even without a result event; foreground timeout > 540s is rejected", async () => {
+test("timeouts preserve partial streamed text even without a result event; without --timeout there is no time limit", async () => {
   const repo = makeRepo({ "a.js": "1\n" });
   const t1 = fakeEnv({ FAKE_AGY_SCENARIO: "timeout" });
   const r1 = await runCompanion(["ask", "--input", inputFile(tempDir(), "--timeout 60 big question")], { cwd: repo, env: t1.env });
@@ -165,9 +165,27 @@ test("timeouts preserve partial streamed text even without a result event; foreg
   assert.match(r2.stdout, /PARTIAL_STREAM/);
   assert.match(r2.stdout, /time limit/);
 
-  const badHigh = await runCompanion(["ask", "--input", inputFile(tempDir(), "--timeout 600 hi")], { cwd: repo, env: t1.env });
-  assert.equal(badHigh.code, 2);
-  assert.match(badHigh.stdout, /at most 540/);
+  // Exit code 3 without a time limit is an ordinary failure, reported with its exit code.
+  const r3 = await runCompanion(["ask", "--input", inputFile(tempDir(), "big question")], { cwd: repo, env: t2.env });
+  assert.equal(r3.code, 1);
+  assert.match(r3.stdout, /agy finished without a result \(exit 3\)/);
+  assert.doesNotMatch(r3.stdout, /time limit/);
+  // A reported success with a non-zero exit keeps the answer but is recorded as failed.
+  const r4 = await runCompanion(["ask", "--input", inputFile(tempDir(), "big question")], { cwd: repo, env: t1.env });
+  assert.equal(r4.code, 1);
+  assert.match(r4.stdout, /PARTIAL/);
+  assert.match(r4.stdout, /agy reported success but exited with code 3, so the run is recorded as failed/);
+  assert.doesNotMatch(r4.stdout, /time limit/);
+
+  const plain = fakeEnv();
+  const none = await runCompanion(["ask", "--input", inputFile(tempDir(), "hi")], { cwd: repo, env: plain.env });
+  assert.equal(none.code, 0, none.stdout);
+  const long = await runCompanion(["ask", "--input", inputFile(tempDir(), "--timeout 30000 hi")], { cwd: repo, env: plain.env });
+  assert.equal(long.code, 0, "a long --timeout is accepted in an attached run");
+  const [noLimit, withLimit] = runs(plain.log);
+  assert.ok(!noLimit.args.includes("--print-timeout"), "without --timeout agy gets no time limit");
+  const given = parseInt(withLimit.args[withLimit.args.indexOf("--print-timeout") + 1], 10);
+  assert.ok(given > 29990 && given <= 30000, `agy gets the time left of --timeout (${given}s)`);
 
   const ok20 = await runCompanion(["ask", "--input", inputFile(tempDir(), "--timeout 20 hi")], { cwd: repo, env: fakeEnv().env });
   assert.equal(ok20.code, 0, "--timeout 20 starts and completes cleanly even after prep time");
@@ -201,11 +219,11 @@ test("--resume continues the latest conversation; cross-command resume includes 
   assert.match(third.prompt, /replaces any session policy/);
 });
 
-test("background job: status, wait, result, and cancel via control file (bare cancel refuses to cancel all)", async () => {
+test("detached job: status, wait, result, and cancel via control file (bare cancel refuses to cancel all)", async () => {
   const repo = makeRepo({ "a.js": "1\n" });
   const slow = fakeEnv({ FAKE_AGY_SCENARIO: "slow" });
-  const start = await runCompanion(["research", "--input", inputFile(tempDir(), "--background what is X?")], { cwd: repo, env: slow.env });
-  const id = /Started background job (\S+)/.exec(start.stdout)?.[1];
+  const start = await runCompanion(["research", "--input", inputFile(tempDir(), "--detach what is X?")], { cwd: repo, env: slow.env });
+  const id = /Started detached job (\S+)/.exec(start.stdout)?.[1];
   assert.ok(id, start.stdout);
   const waited = await runCompanion(["status", "--input", inputFile(tempDir(), `${id} --wait`)], { cwd: repo, env: slow.env });
   assert.match(waited.stdout, new RegExp(`${id}\\s+research\\s+level read\\s+done`));
@@ -213,8 +231,8 @@ test("background job: status, wait, result, and cancel via control file (bare ca
   assert.match(res.stdout, /FAKE_ANSWER/);
 
   const hang = fakeEnv({ FAKE_AGY_SCENARIO: "hang" });
-  const h = await runCompanion(["ask", "--input", inputFile(tempDir(), "--background hang forever")], { cwd: repo, env: hang.env });
-  const hid = /Started background job (\S+)/.exec(h.stdout)?.[1];
+  const h = await runCompanion(["ask", "--input", inputFile(tempDir(), "--detach hang forever")], { cwd: repo, env: hang.env });
+  const hid = /Started detached job (\S+)/.exec(h.stdout)?.[1];
   assert.ok(hid, h.stdout);
   // Give worker a moment to claim & start.
   await new Promise((r) => setTimeout(r, 400));
@@ -227,6 +245,29 @@ test("background job: status, wait, result, and cancel via control file (bare ca
   assert.match(fin.stdout, /cancelled/);
 });
 
+// Windows has no catchable SIGTERM: Claude Code stops a task there by ending the process
+// tree, which takes agy (started in the same tree) with it.
+test("attached run: a stop signal stops agy and records the job as cancelled", { skip: process.platform === "win32" ? "no catchable SIGTERM on Windows" : false }, async () => {
+  const repo = makeRepo({ "a.js": "1\n" });
+  const { env, log } = fakeEnv({ FAKE_AGY_SCENARIO: "hang" });
+  const child = spawn(process.execPath, [COMPANION, "ask", "--input", inputFile(tempDir(), "long question")], { cwd: repo, env });
+  let stdout = "";
+  child.stdout.on("data", (d) => { stdout += d; });
+  const closed = new Promise((r) => child.on("close", (code) => r(code)));
+  // Wait until agy is running, then stop the command as Claude Code stops a task.
+  for (let i = 0; i < 100 && !runs(log).length; i++) await new Promise((r) => setTimeout(r, 100));
+  assert.equal(runs(log).length, 1, "agy started");
+  const startedAt = Date.now();
+  child.kill("SIGTERM");
+  assert.equal(await closed, 143, stdout);
+  assert.ok(Date.now() - startedAt < 15000, "agy was stopped instead of running to its end");
+  assert.match(stdout, /The run was stopped: the process running it received SIGTERM/);
+  const id = /job (\d{8}-\d{6}-[a-z0-9]{4})/.exec(stdout)?.[1];
+  assert.ok(id, stdout);
+  const st = await runCompanion(["status", "--input", inputFile(tempDir(), id)], { cwd: repo, env });
+  assert.match(st.stdout, new RegExp(`${id}\\s+ask\\s+level read\\s+cancelled`));
+});
+
 test("_worker rejects invalid job ids without writing outside jobs directory", async () => {
   const repo = makeRepo({ "a.js": "1\n" });
   const { env } = fakeEnv();
@@ -235,10 +276,10 @@ test("_worker rejects invalid job ids without writing outside jobs directory", a
   assert.ok(!existsSync(join(repo, "evil")));
 });
 
-test("transfer: uses session hook transcript, rejects --write/--resume, and is NOT tracked in ledger", async () => {
+test("transfer: runs attached, uses the hook's transcript, rejects --write/--resume, and is NOT tracked in ledger", async () => {
   const repo = makeRepo({ "a.js": "1\n" });
   const cfg = tempDir();
-  const projDir = join(cfg, "projects", encodeProjectDir(repo));
+  const projDir = join(cfg, "projects", "some-project");
   mkdirSync(projDir, { recursive: true });
   const s1 = join(projDir, "session-1.jsonl");
   const s2 = join(projDir, "session-2.jsonl");
@@ -248,13 +289,13 @@ test("transfer: uses session hook transcript, rejects --write/--resume, and is N
 
   assert.equal((await runCompanion(["transfer", "--input", inputFile(tempDir(), "--write brief")], { cwd: repo, env })).code, 2);
   assert.equal((await runCompanion(["transfer", "--input", inputFile(tempDir(), "--resume brief")], { cwd: repo, env })).code, 2);
+  for (const gone of ["--background", "--foreground"]) {
+    assert.equal((await runCompanion(["transfer", "--input", inputFile(tempDir(), `${gone} brief`)], { cwd: repo, env })).code, 2, `${gone} is gone`);
+  }
 
-  const both = await runCompanion(["transfer", "--input", inputFile(tempDir(), "--background --foreground brief")], { cwd: repo, env });
-  assert.equal(both.code, 2);
-  assert.match(both.stdout, /either --background or --foreground/);
-
-  const r = await runCompanion(["transfer", "--input", inputFile(tempDir(), "--foreground Goal: finish the parser.")], { cwd: repo, env });
+  const r = await runCompanion(["transfer", "--input", inputFile(tempDir(), "Goal: finish the parser.")], { cwd: repo, env });
   assert.equal(r.code, 0, r.stdout);
+  assert.match(r.stdout, /^\[agy\] starting transfer · /);
   assert.match(r.stdout, /agy --conversation 11111111-2222-3333-4444-555555555555 --add-dir "/);
   assert.match(r.stdout, /does not track or clean up/);
   const [call] = runs(log);
@@ -269,18 +310,32 @@ test("transfer: uses session hook transcript, rejects --write/--resume, and is N
   assert.match(convList.stdout, /none/, "handoff conversation is not tracked");
 });
 
-test("transfer runs in the background by default; its result ends with the continue command", async () => {
+test("transfer without a usable transcript relies on the brief; with --detach its result ends with the continue command", async () => {
   const repo = makeRepo({ "a.js": "1\n" });
   const cfg = tempDir();
-  const projDir = join(cfg, "projects", encodeProjectDir(repo));
+  const projDir = join(cfg, "projects", "some-project");
   mkdirSync(projDir, { recursive: true });
   const s1 = join(projDir, "session-1.jsonl");
   writeFileSync(s1, '{"type":"user"}\n');
-  const { env } = fakeEnv({ CLAUDE_CONFIG_DIR: cfg, AGY_CC_TRANSCRIPT: s1, AGY_CC_CLAUDE_SESSION: "sess-a" });
 
-  const start = await runCompanion(["transfer", "--input", inputFile(tempDir(), "Goal: finish the parser.")], { cwd: repo, env });
+  // The hook's path is the only source besides --source: a missing file means no transcript.
+  const missing = fakeEnv({ CLAUDE_CONFIG_DIR: cfg, AGY_CC_TRANSCRIPT: join(projDir, "gone.jsonl") });
+  const noCopy = await runCompanion(["transfer", "--input", inputFile(tempDir(), "Goal: finish the parser.")], { cwd: repo, env: missing.env });
+  assert.equal(noCopy.code, 0, noCopy.stdout);
+  assert.match(noCopy.stdout, /no session transcript was available \(this session's transcript was not found at /);
+  assert.match(noCopy.stdout, /agy --conversation 11111111-2222-3333-4444-555555555555\n/, "no --add-dir without a transcript");
+  const [call] = runs(missing.log);
+  assert.ok(!call.args.includes("--add-dir"));
+  assert.doesNotMatch(call.prompt, /## Session transcript/);
+  const noHook = await runCompanion(["transfer", "--input", inputFile(tempDir(), "Goal: finish the parser.")], { cwd: repo, env: fakeEnv({ CLAUDE_CONFIG_DIR: cfg }).env });
+  assert.match(noHook.stdout, /no session transcript was available \(the plugin's SessionStart hook did not report/);
+  const viaSource = await runCompanion(["transfer", "--input", inputFile(tempDir(), `--source "${s1}" Goal: finish the parser.`)], { cwd: repo, env: missing.env });
+  assert.match(viaSource.stdout, /--add-dir "/, "--source still supplies a transcript");
+
+  const { env } = fakeEnv({ CLAUDE_CONFIG_DIR: cfg, AGY_CC_TRANSCRIPT: s1, AGY_CC_CLAUDE_SESSION: "sess-a" });
+  const start = await runCompanion(["transfer", "--input", inputFile(tempDir(), "--detach Goal: finish the parser.")], { cwd: repo, env });
   assert.equal(start.code, 0, start.stdout);
-  const id = /Started background job (\S+) \(transfer · /.exec(start.stdout)?.[1];
+  const id = /Started detached job (\S+) \(transfer · /.exec(start.stdout)?.[1];
   assert.ok(id, start.stdout);
   assert.match(start.stdout, /It ends with the command to continue the conversation in a terminal\./);
   const waited = await runCompanion(["status", "--input", inputFile(tempDir(), `${id} --wait`)], { cwd: repo, env });
@@ -288,7 +343,7 @@ test("transfer runs in the background by default; its result ends with the conti
   const res = await runCompanion(["result", "--input", inputFile(tempDir(), id)], { cwd: repo, env });
   assert.match(res.stdout, /agy --conversation 11111111-2222-3333-4444-555555555555 --add-dir "/);
   const convList = await runCompanion(["conversations", "--input", inputFile(tempDir(), "--all")], { cwd: repo, env });
-  assert.match(convList.stdout, /none/, "a background handoff is not tracked either");
+  assert.match(convList.stdout, /none/, "a detached handoff is not tracked either");
 });
 
 test("conversations & cleanup: preview token, never deletes external UUIDs, release works, resume skips deleted", async () => {
@@ -372,6 +427,82 @@ test("cleanup confirmation skips conversations that became active again after pr
   assert.equal(readFakeLog(log).some((e) => e.args && e.args[1] === "clean"), false, "reactivated conversation was not deleted");
 });
 
+test("a failed delete command is checked against agy's list: gone conversations are dropped, the rest stay tracked", async () => {
+  const repo = makeRepo({ "a.js": "1\n" });
+  const { env } = fakeEnv({ FAKE_AGY_UNIQUE_CONV: "1" });
+  const ids = [];
+  for (const q of ["one", "two", "three"]) {
+    const a = await runCompanion(["ask", "--input", inputFile(tempDir(), q)], { cwd: repo, env });
+    ids.push(/conversation ([0-9a-f-]{36})/.exec(a.stdout)?.[1]);
+  }
+  const preview = await runCompanion(["cleanup", "--preview", "--input", inputFile(tempDir(), "--all")], { cwd: repo, env });
+  const token = /--confirm ([a-z0-9]+)/.exec(preview.stdout)?.[1];
+  assert.ok(token, preview.stdout);
+
+  // agy deletes one conversation and then fails.
+  const done = await runCompanion(["cleanup", "--input", inputFile(tempDir(), `--confirm ${token}`)], { cwd: repo, env: { ...env, FAKE_AGY_CLEAN_FAIL: "partial" } });
+  assert.equal(done.code, 1, done.stdout);
+  assert.match(done.stdout, /agy's delete command failed \(exit 1: clean failed after the first conversation\); 1 of 3 are gone, 2 remain: /);
+  assert.match(done.stdout, /Deleted 1 of 3; the rest failed/);
+  const listed = await runCompanion(["conversations", "--input", inputFile(tempDir(), "--workspace")], { cwd: repo, env });
+  const tracked = ids.filter((id) => listed.stdout.includes(id.slice(0, 8)));
+  assert.equal(tracked.length, 2, listed.stdout);
+
+  // A successful delete command (exit 0) is taken as deleting the whole batch.
+  const again = await runCompanion(["cleanup", "--preview", "--input", inputFile(tempDir(), "--all")], { cwd: repo, env });
+  const token2 = /--confirm ([a-z0-9]+)/.exec(again.stdout)?.[1];
+  const ok = await runCompanion(["cleanup", "--input", inputFile(tempDir(), `--confirm ${token2}`)], { cwd: repo, env });
+  assert.equal(ok.code, 0, ok.stdout);
+  assert.match(ok.stdout, /Deleted 2 agy conversation\(s\)\./);
+});
+
+test("agy's conversation list: unrecognized or failed output is shown and changes nothing; unreadable times block only age-based selection", async () => {
+  const repo = makeRepo({ "a.js": "1\n" });
+  const { env, convs, home } = fakeEnv({ FAKE_AGY_UNIQUE_CONV: "1" });
+  const a1 = await runCompanion(["ask", "--input", inputFile(tempDir(), "initial")], { cwd: repo, env });
+  const c1 = /conversation ([0-9a-f-]{36})/.exec(a1.stdout)?.[1];
+  assert.ok(c1, a1.stdout);
+  const run = (sub, input, extra = {}) => runCompanion([sub, ...(sub === "cleanup" ? ["--preview"] : []), "--input", inputFile(tempDir(), input)], { cwd: repo, env: { ...env, ...extra } });
+
+  const unknown = { FAKE_AGY_LIST_FORMAT: "unknown" };
+  const listed = await run("conversations", "--workspace", unknown);
+  assert.equal(listed.code, 0, listed.stdout);
+  assert.match(listed.stdout, /does not recognize\. agy printed:\n {4}Conversations: \(new layout\)\n {6}something unexpected/);
+  assert.match(listed.stdout, new RegExp(`${c1.slice(0, 8)}.*\\(plugin\\)`));
+  const cleanUnknown = await run("cleanup", "--all", unknown);
+  assert.equal(cleanUnknown.code, 2);
+  assert.match(cleanUnknown.stdout, /agy printed:[\s\S]*nothing was selected/);
+  const explicit = await run("conversations", `clean ${c1.slice(0, 8)}`, unknown);
+  assert.equal(explicit.code, 2);
+  assert.match(explicit.stdout, /nothing was selected/);
+
+  const failed = await run("conversations", "--workspace", { FAKE_AGY_LIST_FAIL: "1" });
+  assert.match(failed.stdout, /could not be read \(exit 1: list failed\)/);
+  assert.match(failed.stdout, new RegExp(c1.slice(0, 8)), "the entry is kept");
+
+  const badtime = { FAKE_AGY_LIST_FORMAT: "badtime" };
+  const listedBad = await run("conversations", "--workspace", badtime);
+  assert.match(listedBad.stdout, new RegExp(`1 row\\(s\\) of agy's list could not be read[\\s\\S]*agy printed:\\n {4}${c1}`));
+  const ageBased = await run("cleanup", "--older-than 0s", badtime);
+  assert.equal(ageBased.code, 0, ageBased.stdout);
+  assert.match(ageBased.stdout, /Not selected: 1 conversation\(s\) whose row in agy's list could not be read/);
+  assert.match(ageBased.stdout, /No conversations to delete\./);
+  const all = await run("cleanup", "--all", badtime);
+  assert.match(all.stdout, /These 1 agy conversation\(s\) would be deleted/, "--all does not depend on activity");
+
+  // agy's real empty-list wording counts as an empty list: the entry is dropped (backdated
+  // past the grace period that protects entries created while the list was being read).
+  const ledgerFile = join(home, "conversations.json");
+  const data = JSON.parse(readFileSync(ledgerFile, "utf8"));
+  const hourAgo = new Date(Date.now() - 3600_000).toISOString();
+  for (const c of Object.values(data.conversations)) { c.createdAt = hourAgo; c.lastUsedAt = hourAgo; }
+  writeFileSync(ledgerFile, JSON.stringify(data));
+  writeFileSync(convs, "{}");
+  const empty = await run("conversations", "--workspace");
+  assert.match(empty.stdout, /1 conversation\(s\) no longer in agy's history were dropped/);
+  assert.doesNotMatch(empty.stdout, /Note:/);
+});
+
 test("write level stops and warns when workspace path has glob chars blocking .git protection; --allow-unprotected-git proceeds", async () => {
   const parent = tempDir("agy-cc-glob-");
   const repo = join(parent, "project[1]");
@@ -430,6 +561,17 @@ test("bare --resume stays in the current Claude Code session; without one it use
   assert.equal(noSession.code, 0, noSession.stdout);
   const calls = runs(log);
   assert.deepEqual(calls.slice(1).map((c) => c.args[c.args.indexOf("--conversation") + 1]), [conv, conv, conv]);
+
+  // Claude Code's own CLAUDE_CODE_SESSION_ID wins over the hook's variable.
+  const fromClaude = await runCompanion(["ask", "--input", inputFile(tempDir(), "--resume via claude")], { cwd: repo, env: { ...env, CLAUDE_CODE_SESSION_ID: "sess-a", AGY_CC_CLAUDE_SESSION: "sess-b" } });
+  assert.equal(fromClaude.code, 0, fromClaude.stdout);
+  const notHook = await runCompanion(["ask", "--input", inputFile(tempDir(), "--resume via claude")], { cwd: repo, env: { ...env, CLAUDE_CODE_SESSION_ID: "sess-c", AGY_CC_CLAUDE_SESSION: "sess-a" } });
+  assert.equal(notHook.code, 2, notHook.stdout);
+  assert.match(notHook.stdout, /This Claude Code session has no earlier agy conversation/);
+  const setupClaude = await runCompanion(["setup", "--input", inputFile(tempDir(), "")], { cwd: repo, env: { ...env, CLAUDE_CODE_SESSION_ID: "sess-a" } });
+  assert.match(setupClaude.stdout, /Claude Code session: sess-a \(from Claude Code;/);
+  const setupHook = await runCompanion(["setup", "--input", inputFile(tempDir(), "")], { cwd: repo, env: { ...env, AGY_CC_CLAUDE_SESSION: "sess-b" } });
+  assert.match(setupHook.stdout, /Claude Code session: sess-b \(from the plugin's SessionStart hook;/);
 });
 
 test("models, model preserves existing default effort in echo, and update propagates failures", async () => {
@@ -455,21 +597,30 @@ test("models, model preserves existing default effort in echo, and update propag
   assert.match(updFail.stdout, /agy update failed/);
 });
 
-test("setup checks live sign-in (does not trust stale cache) and probe verifies actual run_command output", async () => {
+test("setup reads the model list live (failed and unrecognized are told apart) and probe verifies actual run_command output", async () => {
   const repo = makeRepo({ "a.js": "1\n" });
   const { env, log } = fakeEnv();
 
   // Warm cache with a good setup first.
   const ok = await runCompanion(["setup", "--input", inputFile(tempDir(), "")], { cwd: repo, env });
   assert.equal(ok.code, 0, ok.stdout);
-  assert.match(ok.stdout, /sign-in: OK/);
+  assert.match(ok.stdout, /model list: OK \(5 models, agy signed in[;)]/);
   assert.equal(runs(log).length, 0);
 
-  // Now live `agy models` fails while cache exists -> setup must report FAILED.
+  // Now live `agy models` fails while cache exists -> setup must report FAILED with the exit status.
   const stale = await runCompanion(["setup", "--input", inputFile(tempDir(), "")], { cwd: repo, env: { ...env, FAKE_AGY_MODELS_FAIL: "1" } });
   assert.equal(stale.code, 1);
-  assert.match(stale.stdout, /sign-in: FAILED/);
-  assert.match(stale.stdout, /cached model list exists/);
+  assert.match(stale.stdout, /model list: FAILED\. agy models failed \(exit 1: error: authentication required\)\. If agy is not signed in/);
+  assert.match(stale.stdout, /cached model list from an earlier run exists/);
+
+  // A successful call with an unknown layout is not a sign-in failure: agy's output is shown.
+  const unknown = await runCompanion(["setup", "--input", inputFile(tempDir(), "")], { cwd: repo, env: { ...env, FAKE_AGY_MODELS_FAIL: "unknown" } });
+  assert.equal(unknown.code, 1);
+  assert.match(unknown.stdout, /model list: NOT RECOGNIZED\. agy models printed output the plugin does not recognize, so the sign-in state is unknown\. agy printed:\n {4}MODELS\n {6}\(new layout\)/);
+  assert.doesNotMatch(unknown.stdout, /run `agy` once/);
+  const models = await runCompanion(["models", "--input", inputFile(tempDir(), "--refresh")], { cwd: repo, env: { ...env, FAKE_AGY_MODELS_FAIL: "unknown" } });
+  assert.match(models.stdout, /\(cached, because agy's list could not be read just now; see below\)/);
+  assert.match(models.stdout, /does not recognize/);
 
   // Fake probe response without run_command tool -> UNKNOWN (not available).
   const fakeProbe = await runCompanion(["setup", "--input", inputFile(tempDir(), "--probe")], { cwd: repo, env: { ...env, FAKE_AGY_SCENARIO: "probe-fake" } });

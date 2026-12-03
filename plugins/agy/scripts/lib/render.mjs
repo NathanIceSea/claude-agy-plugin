@@ -47,7 +47,7 @@ export function renderFooter(r) {
   ].filter(Boolean);
   if (facts.length) lines.push(`[agy] ${facts.join(" · ")}`);
   if (r.status && r.status !== "SUCCESS") lines.push(`[agy] status: ${r.status}`);
-  if (r.timedOut) lines.push("[agy] the run hit its time limit; the answer above may be incomplete (use --timeout or --background for longer tasks)");
+  if (r.timedOut) lines.push("[agy] the run hit its time limit (--timeout); the answer above may be incomplete");
   if (r.denied && r.denied.length) lines.push(`[agy] blocked by policy: ${r.denied.map((d) => d.display_name || d.action).join(", ")}`);
   if (r.continued) lines.push("[agy] agy stopped after a blocked tool call; the plugin resumed the conversation once to get the final answer");
   if (r.changes === null) {

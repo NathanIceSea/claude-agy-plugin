@@ -70,7 +70,7 @@ The answer is followed by **info lines** starting with `[agy]`. The first names 
 | `/agy:adversarial-review` | Challenge the design, assumptions and failure modes; same scope as review | read, cannot be raised |
 | `/agy:rescue` | Delegate a change; agy edits files in the workspace | write |
 | `/agy:transfer` | Hand the current work over to agy and continue with it in a terminal | read for the first turn, cannot be raised |
-| `/agy:status` `/agy:result` `/agy:cancel` | Check, fetch or stop background jobs | - |
+| `/agy:status` `/agy:result` `/agy:cancel` | Check, fetch or stop detached jobs | - |
 | `/agy:conversations` `/agy:cleanup` | Inspect, release or delete the agy conversations the plugin created | - |
 | `/agy:models` `/agy:model` | Models on your account; the default model | - |
 | `/agy:setup` `/agy:install` `/agy:update` | Health check, install agy, update agy | - |
@@ -82,8 +82,8 @@ The answer is followed by **info lines** starting with `[agy]`. The first names 
 | `--read` `--write` `--auto` | Run at another access level; see "Access levels". Review and handoff accept read only. |
 | `--model <model>` `--effort <effort>` | Choose the model and reasoning effort; see "Models". |
 | `--resume [conversation-id\|job-id]` | Continue an existing agy conversation; see "Follow-ups, handoff and cleanup". Not for handoff. |
-| `--background` `--foreground` | Run in the background, for long jobs. Handoff runs in the background by default, and `--foreground` makes it wait instead. |
-| `--timeout <seconds>` | Job time limit, at least 20 s; at most 540 s in the foreground, one hour by default and six hours at most in the background. |
+| `--detach` | Run as a detached job, outside Claude Code's task management; see "Attached and detached runs". |
+| `--timeout <seconds>` | Job time limit, at least 20 s. Without it a job has no time limit, attached or detached. |
 | `--allow-sensitive` `--protect-sensitive` | Lift or apply the secret-file block; see "Secret files". |
 | `--base <ref>` | The branch or commit a review compares against. |
 | `--source <transcript>` | The Claude Code session transcript a handoff uses. |
@@ -144,21 +144,21 @@ To choose another model:
 
 ## Follow-ups, handoff and cleanup
 
-Three things are involved. A **Claude Code session** is your session with Claude. A **job** is one run of a command that makes agy work, such as `/agy:ask` or `/agy:rescue`. An **agy conversation** is agy's own saved history, typically a few hundred KB each, which the plugin deletes only when you confirm a cleanup. One Claude Code session can start many jobs, and each job is one turn in an agy conversation: by default every job opens a new agy conversation, and with `--resume` it continues an existing one. The plugin's SessionStart hook tells it which Claude Code session is current, so jobs and agy conversations are filed under the session that made them.
+Three things are involved. A **Claude Code session** is your session with Claude. A **job** is one run of a command that makes agy work, such as `/agy:ask` or `/agy:rescue`. An **agy conversation** is agy's own saved history, typically a few hundred KB each, which the plugin deletes only when you confirm a cleanup. One Claude Code session can start many jobs, and each job is one turn in an agy conversation: by default every job opens a new agy conversation, and with `--resume` it continues an existing one. Claude Code tells the plugin which Claude Code session is current (on older Claude Code versions, the plugin's SessionStart hook does), so jobs and agy conversations are filed under the session that made them.
 
-**Follow-ups:** a bare `--resume` continues the agy conversation of the latest job in the current Claude Code session. If this session has none, the job stops; find a conversation from another session with `/agy:conversations --workspace` and pass it as `--resume <conversation-id>`. When the plugin cannot tell the Claude Code session (the hook has not run), it uses the newest agy conversation in the workspace. You can also pass a conversation UUID or a job id. The session policy is sent again on every turn, so a follow-up runs at the level of the command that continues it.
+**Follow-ups:** a bare `--resume` continues the agy conversation of the latest job in the current Claude Code session. If this session has none, the job stops; find a conversation from another session with `/agy:conversations --workspace` and pass it as `--resume <conversation-id>`. When the plugin cannot tell the Claude Code session, it uses the newest agy conversation in the workspace. You can also pass a conversation UUID or a job id. The session policy is sent again on every turn, so a follow-up runs at the level of the command that continues it.
 
-**Handoff:** `/agy:transfer` opens a new agy conversation and gives you an `agy --conversation …` command to continue in a terminal. Reading a whole transcript can take a while, so a handoff runs in the background by default: Claude waits for it and shows the result, or you fetch it later with `/agy:result <id>`; `--foreground` waits in the foreground instead (at most 9 minutes). The session policy covers only the first turn; afterwards your own agy settings apply, and the plugin neither tracks nor cleans up that agy conversation.
+**Handoff:** `/agy:transfer` opens a new agy conversation and gives you an `agy --conversation …` command to continue in a terminal. agy reads the handoff brief Claude writes and a copy of this session's transcript, the one Claude Code reported to the plugin's SessionStart hook (or a file given with `--source`); without one, the handoff relies on the brief alone and says so. The session policy covers only the first turn; afterwards your own agy settings apply, and the plugin neither tracks nor cleans up that agy conversation.
 
-**Managing and cleaning up:** the conversation ledger records only the agy conversations the plugin opened, not handoffs or external conversations continued by UUID. `/agy:conversations` lists those of the current Claude Code session (widen with `--session <id>`, `--workspace`, `--all`); `show <id>` shows details, `release <id>` hands one back to you (it stays in agy, the plugin stops managing it), and `clean …` deletes. `/agy:cleanup` deletes agy conversations with no activity for 7 days by agy's own last-activity time (`--older-than` or `--all` to change that). Every deletion is previewed first and needs a one-time confirmation token.
+**Managing and cleaning up:** the conversation ledger records only the agy conversations the plugin opened, not handoffs or external conversations continued by UUID. `/agy:conversations` lists those of the current Claude Code session (widen with `--session <id>`, `--workspace`, `--all`); `show <id>` shows details, `release <id>` hands one back to you (it stays in agy, the plugin stops managing it), and `clean …` deletes. `/agy:cleanup` deletes agy conversations with no activity for 7 days by agy's own last-activity time (`--older-than` or `--all` to change that). Every deletion is previewed first and needs a one-time confirmation token. The plugin reads agy's conversation list, which agy prints for people; when the list cannot be read or has an unknown layout, the plugin shows what agy printed, deletes nothing and drops nothing from its records, and a conversation whose time it cannot read is never chosen by age.
 
-**Foreground and background:** a foreground job runs for at most 9 minutes from start (Claude Code stops a command after 10 minutes) and keeps any partial answer on timeout. For long work add `--background`, then use `/agy:status <id>` (`--wait` to block), `/agy:result <id>` or `/agy:cancel <id>` (`--all` stops every running job in this workspace).
+**Attached and detached runs:** by default a job runs attached: Claude runs it as a Claude Code background task, so Claude keeps working while agy works, Claude Code reports when the job ends, and stopping that task stops agy. A job has no time limit unless you give `--timeout`, and keeps any partial answer when it runs out. In unattended runs (`claude -p`, the Agent SDK, CI, cloud sessions) Claude Code gives a background task 30 minutes by default and 2 hours at most, so use `--detach` for longer work there. `--detach` starts a detached job, outside Claude Code's task management, and returns its id at once; then use `/agy:status <id>` (`--wait` to block), `/agy:result <id>` or `/agy:cancel <id>` (`--all` stops every running job in this workspace).
 
 ## Local data
 
 - The plugin keeps a jobs directory `jobs/` and the conversation ledger `conversations.json` under `~/.agy-cc/` (change it with `AGY_CC_HOME`). Each job's directory holds its generated settings, full prompt, progress log, answer, and for a handoff the copied session transcript; the latest 50 finished jobs are kept per workspace.
 - `/agy:cleanup` and `/agy:conversations clean` delete agy's conversations only, never the local job records.
-- The SessionStart hook is silent: it only puts the current Claude Code session id and transcript path into environment variables for conversation filing and `/agy:transfer`, and adds nothing to the conversation.
+- The SessionStart hook is silent: it only puts the current Claude Code session's transcript path (for `/agy:transfer`) and its id (used when Claude Code does not provide one) into environment variables, and adds nothing to the conversation.
 
 ## Troubleshooting
 

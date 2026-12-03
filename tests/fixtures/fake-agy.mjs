@@ -8,7 +8,7 @@
 //   softdeny          first run: empty answer + denied_actions; a --conversation run then answers
 //   softdeny-fail     first run: empty answer + denied_actions; resume fails with exit 1 / no result
 //   transient         first run fails with "empty conversation id"; later runs answer
-//   slow              answers after a short delay (background jobs)
+//   slow              answers after a short delay (detached jobs)
 //   hang              waits 30s without finishing (cancel tests)
 //   timeout           exits with code 3 after emitting partial text + result
 //   timeout-no-result exits with code 3 after emitting streamed text_delta and NO result event
@@ -40,6 +40,8 @@ if (args[0] === "models") {
     process.stderr.write("error: authentication required\n");
     process.exit(1);
   }
+  // FAKE_AGY_MODELS_FAIL=unknown: succeeds with a layout the plugin does not recognize.
+  if (process.env.FAKE_AGY_MODELS_FAIL === "unknown") { console.log("MODELS\n  (new layout)"); process.exit(0); }
   process.stderr.write("Fetching available models...\n");
   console.log([
     "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
@@ -55,19 +57,37 @@ if (args[0] === "conversations") {
   record({ args });
   if (args[1] === "list") {
     if (process.env.FAKE_AGY_LIST_FAIL === "1") { process.stderr.write("list failed\n"); process.exit(1); }
+    // FAKE_AGY_LIST_FORMAT: "unknown" prints an unrecognized layout; "badtime" prints rows
+    // whose time column has an unknown format.
+    const format = process.env.FAKE_AGY_LIST_FORMAT || "";
+    if (format === "unknown") { console.log("Conversations: (new layout)\n  something unexpected"); process.exit(0); }
     const m = loadConvs();
     const entries = Object.values(m);
-    if (!entries.length) { console.log("No saved conversations."); process.exit(0); }
-    console.log("ID                                    SIZE     MODIFIED          STATUS  TITLE");
+    if (!entries.length) { console.log("No saved conversations found."); process.exit(0); }
+    // The layout of agy 1.5.22: a summary line, a blank line, the header, then the rows.
+    console.log(`Saved conversations: ${entries.length} (total ${(entries.length * 0.5).toFixed(1)} MB)\n`);
+    console.log("ID                                    SIZE      MODIFIED          STATUS  TITLE");
     for (const c of entries) {
-      console.log(`${c.id}  ${c.size || "0.5 MB"}   ${fmtDate(c.modifiedAt)}  DONE    ${c.title || "test"}`);
+      const when = format === "badtime" ? "3 days ago" : fmtDate(c.modifiedAt);
+      console.log(`${c.id}  ${c.size || "512.0 KB"}  ${when}  idle    ${c.title || "test"}`);
     }
     process.exit(0);
   }
   if (args[1] === "clean") {
-    if (process.env.FAKE_AGY_CLEAN_FAIL === "1") { process.stderr.write("clean failed\n"); process.exit(1); }
+    // Like agy: one unknown id rejects the whole command before anything is deleted.
+    // FAKE_AGY_CLEAN_FAIL=1 fails without deleting; =partial deletes the first id, then fails.
     const m = loadConvs();
-    for (const a of args.slice(2)) if (!a.startsWith("-")) delete m[a.toLowerCase()];
+    const ids = args.slice(2).filter((a) => !a.startsWith("-")).map((a) => a.toLowerCase());
+    const unknown = ids.find((id) => !m[id]);
+    if (unknown) { process.stderr.write(`Error: conversation "${unknown}" not found\n`); process.exit(1); }
+    if (process.env.FAKE_AGY_CLEAN_FAIL === "1") { process.stderr.write("clean failed\n"); process.exit(1); }
+    if (process.env.FAKE_AGY_CLEAN_FAIL === "partial") {
+      delete m[ids[0]];
+      saveConvs(m);
+      process.stderr.write("clean failed after the first conversation\n");
+      process.exit(1);
+    }
+    for (const id of ids) delete m[id];
     saveConvs(m);
     console.log("ok");
     process.exit(0);
@@ -121,7 +141,7 @@ const result = (r) => emit({ event: "result", result: { conversation_id: conv, s
 if (convsPath && scenario !== "transient") {
   const m = loadConvs();
   const title = String(prompt || "").split(/\r?\n/)[0].slice(0, 60);
-  m[conv.toLowerCase()] = { id: conv.toLowerCase(), size: "0.5 MB", modifiedAt: Date.now(), title };
+  m[conv.toLowerCase()] = { id: conv.toLowerCase(), size: "512.0 KB", modifiedAt: Date.now(), title };
   saveConvs(m);
 }
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// SessionStart hook: tells later /agy:* runs which Claude Code session they belong to
-// and where its transcript is, by exporting two variables through CLAUDE_ENV_FILE.
-// It prints nothing (SessionStart output would be added to Claude's context) and never
-// fails the session.
+// SessionStart hook: tells later /agy:* runs where the Claude Code session's transcript is
+// (for /agy:transfer) and which session they belong to, by exporting two variables through
+// CLAUDE_ENV_FILE. The session id is a fallback for Claude Code versions that do not set
+// CLAUDE_CODE_SESSION_ID themselves. It prints nothing (SessionStart output would be added
+// to Claude's context) and never fails the session.
 import { appendFileSync, readFileSync } from "node:fs";
 
 try {

@@ -150,12 +150,17 @@ const PATHSPEC_ENV_KEYS = new Set([
   "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
 ]);
 
-function gitChildEnv(env = process.env) {
+/** Locale variables replaced by LC_ALL=C for git, which then prints its messages in English. */
+const LOCALE_ENV_KEYS = new Set(["LC_ALL", "LANGUAGE"]);
+
+export function gitChildEnv(env = process.env) {
   const out = {};
   for (const [k, v] of Object.entries(env)) {
-    if (PATHSPEC_ENV_KEYS.has(IS_WIN ? k.toUpperCase() : k)) continue;
+    const key = IS_WIN ? k.toUpperCase() : k;
+    if (PATHSPEC_ENV_KEYS.has(key) || LOCALE_ENV_KEYS.has(key)) continue;
     out[k] = v;
   }
+  out.LC_ALL = "C";
   return out;
 }
 
@@ -163,7 +168,9 @@ function gitChildEnv(env = process.env) {
  * Run git with argv (never through a shell). `--no-optional-locks` keeps read-only
  * queries such as `git status` from refreshing and rewriting the user's index, and
  * pathspec override env vars (`GIT_*_PATHSPECS`) are stripped so explicit pathspecs
- * behave deterministically.
+ * behave deterministically. Git runs with LC_ALL=C, because telling "not a git
+ * repository" apart from other fatal errors (both exit 128) needs git's English message;
+ * paths are unaffected, since they are read with -z and core.quotepath=off.
  */
 export function git(cwd, args, { maxBuffer = 64 * 1024 * 1024, timeout = GIT_TIMEOUT_MS, deadline = null } = {}) {
   const computeTimeout = () => {

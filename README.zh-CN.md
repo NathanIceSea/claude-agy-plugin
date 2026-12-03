@@ -70,7 +70,7 @@ agy 读到的一切都会发送给 Google，包括提示词、代码、diff，�
 | `/agy:adversarial-review` | 质疑设计、假设和失败场景，审查范围同上 | 只读，不能提升 |
 | `/agy:rescue` | 委托 agy 动手改，它会修改工作区里的文件 | 写入 |
 | `/agy:transfer` | 把当前工作交接给 agy，之后你在终端里和 agy 接着聊 | 第一轮只读，不能提升 |
-| `/agy:status` `/agy:result` `/agy:cancel` | 查看、取回或停止后台任务 | - |
+| `/agy:status` `/agy:result` `/agy:cancel` | 查看、取回或停止分离运行的任务 | - |
 | `/agy:conversations` `/agy:cleanup` | 查看、释放或清理插件建立的 agy 对话 | - |
 | `/agy:models` `/agy:model` | 查看账号可用的模型；设置默认模型 | - |
 | `/agy:setup` `/agy:install` `/agy:update` | 健康检查、安装 agy、更新 agy | - |
@@ -82,8 +82,8 @@ agy 读到的一切都会发送给 Google，包括提示词、代码、diff，�
 | `--read` `--write` `--auto` | 换一个权限级别，见“权限级别”。审查和交接只接受只读级。 |
 | `--model <模型>` `--effort <强度>` | 指定模型和思考强度，见“模型”。 |
 | `--resume [对话ID\|任务ID]` | 接着已有的 agy 对话继续问，见“接着问、交接与清理”。交接不支持。 |
-| `--background` `--foreground` | 放到后台运行，适合耗时长的任务。交接默认就在后台运行，`--foreground` 让它改为前台等待。 |
-| `--timeout <秒>` | 任务时限，最少 20 秒；前台最多 540 秒，后台默认一小时、最多六小时。 |
+| `--detach` | 分离运行：任务脱离 Claude Code 的任务管理，见“托管运行与分离运行”。 |
+| `--timeout <秒>` | 任务时限，最少 20 秒。不加时，托管运行和分离运行的任务都不限时。 |
 | `--allow-sensitive` `--protect-sensitive` | 放开或启用敏感文件禁读，见“敏感文件”。 |
 | `--base <ref>` | 审查时对比的基准分支或提交。 |
 | `--source <会话记录>` | 交接时指定用哪份 Claude Code 会话记录。 |
@@ -144,21 +144,21 @@ agy 读到的一切都会发送给 Google，包括提示词、代码、diff，�
 
 ## 接着问、交接与清理
 
-这里涉及三样东西：**Claude Code 会话**是你和 Claude 的一次会话；**任务**是让 agy 干活的命令（如 `/agy:ask`、`/agy:rescue`）跑一次；**agy 对话**是 agy 自己保存的对话历史，每条通常有几百 KB，插件只在你确认清理时才删除。一个 Claude Code 会话可以发起多个任务，每个任务是某条 agy 对话里的一轮问答：默认每个任务新开一条 agy 对话，加 `--resume` 时接在已有的 agy 对话后面。插件靠会话启动钩子知道当前是哪个 Claude Code 会话，用它给任务和 agy 对话标注归属。
+这里涉及三样东西：**Claude Code 会话**是你和 Claude 的一次会话；**任务**是让 agy 干活的命令（如 `/agy:ask`、`/agy:rescue`）跑一次；**agy 对话**是 agy 自己保存的对话历史，每条通常有几百 KB，插件只在你确认清理时才删除。一个 Claude Code 会话可以发起多个任务，每个任务是某条 agy 对话里的一轮问答：默认每个任务新开一条 agy 对话，加 `--resume` 时接在已有的 agy 对话后面。Claude Code 会告诉插件当前是哪个 Claude Code 会话（较旧的 Claude Code 版本由插件的会话启动钩子提供），插件用它给任务和 agy 对话标注归属。
 
-**接着问：** `--resume` 不带参数时，接着当前 Claude Code 会话里最近一个任务的 agy 对话；当前会话还没有可接的对话时会报错，这时用 `/agy:conversations --workspace` 查到其他会话的对话，再用 `--resume <对话ID>` 指定。插件没能识别 Claude Code 会话时（钩子尚未运行），取这个工作区最近的一条。也可以直接给对话 UUID 或任务 ID。每一轮都会重新发送会话权限说明，续接时的权限以这一次命令的级别为准。
+**接着问：** `--resume` 不带参数时，接着当前 Claude Code 会话里最近一个任务的 agy 对话；当前会话还没有可接的对话时会报错，这时用 `/agy:conversations --workspace` 查到其他会话的对话，再用 `--resume <对话ID>` 指定。插件没能识别 Claude Code 会话时，取这个工作区最近的一条。也可以直接给对话 UUID 或任务 ID。每一轮都会重新发送会话权限说明，续接时的权限以这一次命令的级别为准。
 
-**交接：** `/agy:transfer` 新开一条 agy 对话，给出一条 `agy --conversation …` 命令，由你在终端里接着聊。agy 要读完整份会话记录，可能比较久，所以交接默认在后台运行：Claude 会等它跑完并给出结果，你也可以之后用 `/agy:result <id>` 取回；`--foreground` 则改为前台等待（最多 9 分钟）。会话权限说明只管第一轮；之后的对话按你自己的 agy 设置运行，插件不记录也不清理这条 agy 对话。
+**交接：** `/agy:transfer` 新开一条 agy 对话，给出一条 `agy --conversation …` 命令，由你在终端里接着聊。agy 读取 Claude 写的交接说明，以及本会话会话记录的副本，即 Claude Code 报告给插件会话启动钩子的那一份（或用 `--source` 指定的文件）；没有会话记录时，只凭交接说明交接，并在结果里注明。会话权限说明只管第一轮；之后的对话按你自己的 agy 设置运行，插件不记录也不清理这条 agy 对话。
 
-**管理与清理：** 对话台账只记录插件新开的 agy 对话，不含交接对话和用 UUID 续接的外部对话。`/agy:conversations` 默认列出当前 Claude Code 会话的 agy 对话（`--session <id>`、`--workspace`、`--all` 扩大范围），可以用 `show <id>` 看详情、`release <id>` 释放（对话留在 agy 里，插件不再管理）、`clean …` 删除。`/agy:cleanup` 按 agy 记录的最后交流时间，删除超过 7 天没有交流的 agy 对话（用 `--older-than` 或 `--all` 调整）。删除前都会先预览，凭一次性确认码执行。
+**管理与清理：** 对话台账只记录插件新开的 agy 对话，不含交接对话和用 UUID 续接的外部对话。`/agy:conversations` 默认列出当前 Claude Code 会话的 agy 对话（`--session <id>`、`--workspace`、`--all` 扩大范围），可以用 `show <id>` 看详情、`release <id>` 释放（对话留在 agy 里，插件不再管理）、`clean …` 删除。`/agy:cleanup` 按 agy 记录的最后交流时间，删除超过 7 天没有交流的 agy 对话（用 `--older-than` 或 `--all` 调整）。删除前都会先预览，凭一次性确认码执行。插件要读取 agy 的对话列表，而这个列表是 agy 给人看的文字；读不到或格式认不出时，插件会原样显示 agy 的输出，不删除对话，也不改动自己的记录；读不出最后交流时间的对话，不会按时间被选中清理。
 
-**前台与后台：** 前台任务从启动起最多运行 9 分钟（Claude Code 单条命令的上限是 10 分钟），超时后保留已收到的部分回答。耗时长的工作加 `--background`，再用 `/agy:status <id>`（加 `--wait` 等它结束）、`/agy:result <id>`、`/agy:cancel <id>`（`--all` 停止本工作区的全部任务）查看、取回或停止。
+**托管运行与分离运行：** 默认是托管运行，即 Claude 把任务作为 Claude Code 的后台任务运行：agy 工作时 Claude 可以继续做别的事，任务结束时 Claude Code 会通知；停止这个后台任务，agy 也随之停止。不加 `--timeout` 时任务不限时，超时后保留已收到的部分回答。在无人值守的场景（`claude -p`、Agent SDK、CI、云端会话）里，Claude Code 默认只给后台任务 30 分钟、最多 2 小时，耗时长的工作要加 `--detach`。`--detach` 是分离运行：任务脱离 Claude Code 的任务管理，命令立即返回任务 ID；之后用 `/agy:status <id>`（加 `--wait` 等它结束）、`/agy:result <id>`、`/agy:cancel <id>`（`--all` 停止本工作区的全部任务）查看、取回或停止。
 
 ## 本地数据
 
 - 插件在 `~/.agy-cc/`（可用环境变量 `AGY_CC_HOME` 改位置）下保存任务目录 `jobs/` 和对话台账 `conversations.json`。任务目录里有每个任务生成的配置、完整提示词、进度日志、回答，以及交接时的会话记录副本；每个工作区保留最近 50 条已结束的任务记录。
 - `/agy:cleanup` 和 `/agy:conversations clean` 只删除 agy 里的对话，不删本地任务记录。
-- 会话启动钩子是静默的：它只把当前 Claude Code 会话的 ID 和会话记录路径写进环境变量，供对话归属和 `/agy:transfer` 使用，不往对话里写任何内容。
+- 会话启动钩子是静默的：它只把当前 Claude Code 会话的会话记录路径（供 `/agy:transfer` 使用）和会话 ID（Claude Code 没有提供时使用）写进环境变量，不往对话里写任何内容。
 
 ## 常见问题
 

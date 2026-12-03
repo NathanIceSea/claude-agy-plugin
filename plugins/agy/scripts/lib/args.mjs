@@ -9,7 +9,7 @@ const ID_LIKE = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 const FLAG_RE = /^--([a-z][a-z0-9-]*)(?:=([\s\S]*))?$/;
 
 const LEVEL = ["read", "write", "auto"];
-const RUN_COMMON = { bool: ["background"], value: ["model", "effort", "timeout"], optional: ["resume"] };
+const RUN_COMMON = { bool: ["detach"], value: ["model", "effort", "timeout"], optional: ["resume"] };
 
 /**
  * Accepted flags per subcommand. `levels` lists the access levels a run command allows;
@@ -22,9 +22,8 @@ export const SPECS = {
   rescue: { ...RUN_COMMON, bool: [...RUN_COMMON.bool, ...LEVEL, "allow-sensitive", "protect-sensitive", "allow-unprotected-git"], levels: LEVEL },
   review: { ...RUN_COMMON, bool: [...RUN_COMMON.bool, "read", "allow-sensitive"], value: [...RUN_COMMON.value, "base"], levels: ["read"] },
   "adversarial-review": { ...RUN_COMMON, bool: [...RUN_COMMON.bool, "read", "allow-sensitive"], value: [...RUN_COMMON.value, "base"], levels: ["read"] },
-  // transfer runs in the background by default (reading a whole transcript can take long);
-  // --foreground waits for it. It never continues an earlier conversation.
-  transfer: { bool: ["read", "allow-sensitive", "background", "foreground"], value: ["model", "effort", "timeout", "source"], optional: [], levels: ["read"] },
+  // transfer never continues an earlier conversation.
+  transfer: { bool: ["read", "allow-sensitive", "detach"], value: ["model", "effort", "timeout", "source"], optional: [], levels: ["read"] },
   status: { bool: ["wait"], value: ["lines"], positionals: 1 },
   result: { bool: [], value: [], positionals: 1 },
   cancel: { bool: ["all"], value: [], positionals: 1 },
@@ -121,9 +120,6 @@ export function parseWithSpec(tokens, spec, { stopAtText = false } = {}) {
   }
   if (flags["allow-sensitive"] && flags["protect-sensitive"]) {
     throw new ArgError("Choose either --allow-sensitive or --protect-sensitive, not both.");
-  }
-  if (flags.background && flags.foreground) {
-    throw new ArgError("Choose either --background or --foreground, not both.");
   }
   return { flags, positionals, rest: tokens.slice(i) };
 }

@@ -8,7 +8,7 @@ Raw arguments:
 
 $ARGUMENTS
 
-Steps:
+Steps (run each command in the foreground, not with `run_in_background`):
 
 - Get a fresh input file path: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" new-input`
 - Write the raw arguments above to that path exactly as given (it may be empty).
@@ -20,5 +20,6 @@ Report the result and, for anything failing, the fix:
 
 - agy not found → `/agy:install`, or set `AGY_BIN`.
 - version too old → `/agy:update`.
-- sign-in failed → run `agy` once in a terminal to sign in.
+- model list FAILED → if agy is not signed in, run `agy` once in a terminal to sign in; otherwise report agy's error.
+- model list NOT RECOGNIZED → agy's output changed in a way the plugin does not read; show what agy printed and suggest updating the plugin.
 - sandbox not available → read and write runs work without terminal commands, and `--auto` is unavailable.

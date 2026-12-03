@@ -1,58 +1,34 @@
-// Locating the current Claude Code session transcript for /agy:transfer.
-// The session hook exports the transcript path of the running session; without it the
-// newest transcript of the project is used, but only when it is unambiguous.
-// Claude Code stores sessions as JSONL under <config>/projects/<encoded cwd>/, where the
-// encoded name replaces every character other than ASCII letters and digits with "-".
-import { chmodSync, copyFileSync, existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
+// The current Claude Code session, and its transcript for /agy:transfer.
+// The session id comes from Claude Code (CLAUDE_CODE_SESSION_ID), else from the plugin's
+// SessionStart hook. The transcript is the one given with --source, else the path Claude
+// Code reported to the hook (transcript_path, exported as AGY_CC_TRANSCRIPT); the plugin
+// never guesses one, since a guess could hand over another session.
+import { chmodSync, copyFileSync, existsSync, lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { ensureDir } from "./paths.mjs";
-
-/** Other transcripts written this recently make "the newest one" ambiguous. */
-export const AMBIGUITY_WINDOW_MS = 2 * 60 * 60 * 1000;
 
 export function claudeConfigDir() {
   return process.env.CLAUDE_CONFIG_DIR ? resolve(process.env.CLAUDE_CONFIG_DIR) : join(homedir(), ".claude");
 }
 
-export function encodeProjectDir(cwd) {
-  return resolve(cwd).replace(/[^A-Za-z0-9]/g, "-");
+/**
+ * The Claude Code session this process runs in, and where its id came from: Claude Code
+ * sets CLAUDE_CODE_SESSION_ID for the commands it runs (it follows /clear and needs no
+ * hook); the plugin's SessionStart hook exports the same id for Claude Code versions
+ * without it. Returns { id, source } with id null when neither is set.
+ */
+export function claudeSessionInfo() {
+  if (process.env.CLAUDE_CODE_SESSION_ID) return { id: process.env.CLAUDE_CODE_SESSION_ID, source: "Claude Code" };
+  if (process.env.AGY_CC_CLAUDE_SESSION) return { id: process.env.AGY_CC_CLAUDE_SESSION, source: "the plugin's SessionStart hook" };
+  return { id: null, source: null };
 }
 
-/** The Claude session this process runs in, when the session hook provided it. */
 export function currentClaudeSession() {
-  return process.env.AGY_CC_CLAUDE_SESSION || null;
+  return claudeSessionInfo().id;
 }
 
-/** Every *.jsonl transcript of the given project directories, newest first (deduplicated). */
-export function transcriptCandidates(dirs) {
-  const projects = join(claudeConfigDir(), "projects");
-  const seenDirs = new Set();
-  const seenFiles = new Set();
-  const out = [];
-  for (const d of dirs) {
-    const dir = join(projects, encodeProjectDir(d));
-    const dirKey = process.platform === "win32" ? dir.toLowerCase() : dir;
-    if (seenDirs.has(dirKey) || !existsSync(dir)) continue;
-    seenDirs.add(dirKey);
-    for (const name of readdirSync(dir)) {
-      if (!name.endsWith(".jsonl")) continue;
-      const full = join(dir, name);
-      try {
-        const st = lstatSync(full);
-        if (!st.isFile()) continue;
-        const real = realpathSync(full);
-        const key = process.platform === "win32" ? real.toLowerCase() : real;
-        if (seenFiles.has(key)) continue;
-        seenFiles.add(key);
-        out.push({ path: full, mtime: st.mtimeMs });
-      } catch {}
-    }
-  }
-  return out.sort((a, b) => b.mtime - a.mtime);
-}
-
-/** Validate a transcript path: a regular .jsonl file whose real path is inside <config>/projects. */
+/** Validate a path the user typed: a regular .jsonl file whose real path is inside <config>/projects. */
 export function validateSource(src) {
   const full = isAbsolute(src) ? src : resolve(src);
   if (!full.endsWith(".jsonl")) throw new Error(`Not a .jsonl transcript: ${full}`);
@@ -68,20 +44,19 @@ export function validateSource(src) {
 }
 
 /**
- * Pick the transcript to hand over: --source, else the session hook's path, else the
- * newest transcript of this project when no other one was written recently.
+ * The transcript to hand over: --source (validated; an invalid one is an error), else the
+ * hook's path when it is a regular .jsonl file. Returns { path, how }, or { path: null, why }
+ * when there is none, and the handoff then relies on the brief alone.
  */
-export function pickTranscript({ source = null, dirs = [] } = {}) {
+export function pickTranscript({ source = null } = {}) {
   if (source) return { path: validateSource(source), how: "given with --source" };
-  if (process.env.AGY_CC_TRANSCRIPT) return { path: validateSource(process.env.AGY_CC_TRANSCRIPT), how: "this Claude Code session" };
-  const cands = transcriptCandidates(dirs);
-  if (!cands.length) throw new Error("Could not find this project's Claude Code session transcript. Pass it with --source <path to .jsonl>.");
-  const recent = cands.filter((c) => cands[0].mtime - c.mtime < AMBIGUITY_WINDOW_MS);
-  if (recent.length > 1) {
-    const list = recent.slice(0, 5).map((c) => `  ${c.path}`).join("\n");
-    throw new Error(`Several Claude Code sessions of this project were active recently, so the current one is unclear. Pass one with --source:\n${list}`);
-  }
-  return { path: validateSource(cands[0].path), how: "the project's newest transcript" };
+  const hookPath = process.env.AGY_CC_TRANSCRIPT;
+  if (!hookPath) return { path: null, why: "the plugin's SessionStart hook did not report this session's transcript" };
+  let st = null;
+  try { st = lstatSync(hookPath); } catch {}
+  if (!st) return { path: null, why: `this session's transcript was not found at ${hookPath}` };
+  if (!hookPath.endsWith(".jsonl") || st.isSymbolicLink() || !st.isFile()) return { path: null, why: `${hookPath} is not a regular .jsonl file` };
+  return { path: hookPath, how: "this Claude Code session" };
 }
 
 /** Copy the transcript into its own private directory, given to agy with --add-dir. */

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { IS_WIN, POSIX_FALLBACK_PATH, canonicalPath, envWithSanitizedPath, findGit, findInstallShell, findTaskkill, git, inspectGitPaths, isFullyAbsolute, parseGitLine, sanitizedPath, workspaceRoot } from "../plugins/agy/scripts/lib/paths.mjs";
+import { IS_WIN, POSIX_FALLBACK_PATH, canonicalPath, envWithSanitizedPath, findGit, findInstallShell, findTaskkill, git, gitChildEnv, inspectGitPaths, isFullyAbsolute, parseGitLine, sanitizedPath, workspaceRoot } from "../plugins/agy/scripts/lib/paths.mjs";
 import { makePathMatcher, scanSensitive } from "../plugins/agy/scripts/lib/sensitive.mjs";
 import { changeSummary, collectReviewDiff, diffSnapshots, parsePorcelainZ, snapshot } from "../plugins/agy/scripts/lib/workspace.mjs";
 import { gitSync, makeRepo, tempDir, writeFiles } from "./helpers.mjs";
@@ -262,6 +262,25 @@ test("collectReviewDiff isolates git subprocesses from inherited GIT_*_PATHSPECS
     assert.match(r.diff, /-old-folder-file/, `${key} base diff includes Folder deletion`);
     assert.match(r.diff, /\+2/, `${key} base diff includes ok.txt edit`);
     assert.doesNotMatch(r.diff, /FOLDER_ENV_SECRET|folder\/\.env/, `${key} base diff omits folder/.env`);
+  }
+});
+
+test("git runs with LC_ALL=C, so its messages can be matched whatever the user's locale", () => {
+  const env = gitChildEnv({ LANG: "de_DE.UTF-8", LANGUAGE: "de", LC_ALL: "de_DE.UTF-8", LC_MESSAGES: "de_DE.UTF-8", GIT_LITERAL_PATHSPECS: "1", HOME: "/h" });
+  assert.equal(env.LC_ALL, "C");
+  assert.equal(env.LANGUAGE, undefined);
+  assert.equal(env.GIT_LITERAL_PATHSPECS, undefined);
+  assert.equal(env.HOME, "/h");
+  // A non-git directory under a non-English locale is still recognized as one.
+  const nonGit = tempDir("agy-cc-nongit-");
+  const prev = { LANG: process.env.LANG, LANGUAGE: process.env.LANGUAGE };
+  process.env.LANG = "de_DE.UTF-8";
+  process.env.LANGUAGE = "de";
+  try {
+    assert.equal(workspaceRoot(nonGit), canonicalPath(nonGit));
+    assert.deepEqual(inspectGitPaths(nonGit), { isRepo: false, paths: [], error: null });
+  } finally {
+    for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
 });
 

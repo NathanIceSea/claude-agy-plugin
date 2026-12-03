@@ -1,5 +1,5 @@
 {
-  "description": "Attribute /agy:* runs to the Claude Code session that started them.",
+  "description": "Tell /agy:* runs where the Claude Code session's transcript is, and its id on Claude Code versions that do not provide one.",
   "hooks": {
     "SessionStart": [
       {

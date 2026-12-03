@@ -17,11 +17,13 @@ agy is Google's Antigravity CLI. This plugin runs it headlessly in the workspace
 | `/agy:review` | review of uncommitted work, or `--base <ref>` | read | read only |
 | `/agy:adversarial-review` | challenging the design and assumptions | read | read only |
 | `/agy:rescue` | delegating an edit to agy | write | read, write, auto |
-| `/agy:transfer` | continuing the current work in an agy conversation (background by default) | read (first turn) | read only, then user's own settings |
-| `/agy:status` `/agy:result` `/agy:cancel` | jobs (`--background` runs) | - | - |
+| `/agy:transfer` | continuing the current work in an agy conversation | read (first turn) | read only, then user's own settings |
+| `/agy:status` `/agy:result` `/agy:cancel` | detached jobs (`--detach`) | - | - |
 | `/agy:conversations` `/agy:cleanup` | inspect, release or delete plugin-created agy conversations | - | - |
 | `/agy:models` `/agy:model` | the account's models; the default model | - | - |
 | `/agy:setup` `/agy:install` `/agy:update` | health check, install, update | - | - |
+
+The run commands (ask through transfer) run as Claude Code background tasks (`run_in_background`) with no time limit: you keep working while agy works, and Claude Code reports when it ends. With `--detach` a run is a detached job outside Claude Code's task management instead; the command returns its id at once, and status, result and cancel handle it. The other commands return quickly and run in the foreground.
 
 ## Access levels
 
@@ -41,7 +43,7 @@ A second plan is useful because it is independent. State the problem, never the 
 
 ## Reading the output
 
-The output starts with an `[agy] starting …` line naming the command, model, effort and level, and ends with `[agy]` lines: the model and effort (without `--model`, `agy's current model`, the one selected in agy's own CLI, named when agy's settings record it), the level, the conversation and job ids, any tool calls blocked by policy, and workspace change checks (listed when a git snapshot detects edits, or explicitly noted as unavailable outside git / if git fails). Files changed during a read run are unexpected; point them out. For long work use `--background` (`/agy:transfer` runs in the background by default; `--foreground` waits), then `/agy:status <id>` and `/agy:result <id>`. Follow-ups go to the same agy conversation with `--resume`: a bare `--resume` continues the latest agy conversation of this Claude Code session only (if it has none, the run stops; find another session's conversation with `/agy:conversations --workspace` and pass its id); cross-command and external UUID resumes include the new command's role.
+The output starts with an `[agy] starting …` line naming the command, model, effort and level, and ends with `[agy]` lines: the model and effort (without `--model`, `agy's current model`, the one selected in agy's own CLI, named when agy's settings record it), the level, the conversation and job ids, any tool calls blocked by policy, and workspace change checks (listed when a git snapshot detects edits, or explicitly noted as unavailable outside git / if git fails). Files changed during a read run are unexpected; point them out. An attached run has no time limit; where Claude Code limits background tasks (unattended sessions such as `claude -p`), use `--detach` for long work, then `/agy:status <id>` and `/agy:result <id>`. Follow-ups go to the same agy conversation with `--resume`: a bare `--resume` continues the latest agy conversation of this Claude Code session only (if it has none, the run stops; find another session's conversation with `/agy:conversations --workspace` and pass its id); cross-command and external UUID resumes include the new command's role.
 
 ## Local storage and privacy
 

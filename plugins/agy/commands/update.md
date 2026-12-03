@@ -4,7 +4,7 @@ argument-hint: ""
 allowed-tools: Bash(node:*)
 ---
 
-Run, with a Bash timeout of 600000 ms:
+Run in the foreground (not with `run_in_background`), with a Bash timeout of 600000 ms:
 
 `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" update`
 

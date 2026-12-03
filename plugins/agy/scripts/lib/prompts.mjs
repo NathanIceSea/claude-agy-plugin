@@ -40,7 +40,7 @@ export const ROLES = {
   ].join("\n"),
   transfer: [
     "You are taking over work from another AI assistant (Claude Code) that was working with the user in this repository.",
-    "Read the handoff brief below. When you need details, consult the full session transcript at the path given in the material (JSONL, one event per line; the user and assistant messages carry the conversation).",
+    "Read the handoff brief below. When the material gives the path of the full session transcript, consult it for details (JSONL, one event per line; the user and assistant messages carry the conversation).",
     "Then reply with: the goal, the current state, the decisions already made, and the next steps you propose.",
     "Do not start the work yet: the user will continue this conversation with you directly.",
     "The session policy above covers only this first reply. When the user continues, their own agy settings decide what you may do; do not assume you are still read-only.",

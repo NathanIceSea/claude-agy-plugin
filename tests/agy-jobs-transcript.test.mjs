@@ -4,7 +4,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import {
-  ARGV_PROMPT_LIMIT, agyVersion, buildArgs, createEventCollector, findAgy, isTransientError, killTree, listModels, parseConversationList,
+  ARGV_PROMPT_LIMIT, agyVersion, buildArgs, createEventCollector, describeListProblem, findAgy, isTransientError, killTree, listModels,
+  parseConversationList,
 } from "../plugins/agy/scripts/lib/agy.mjs";
 import {
   JOB_ID_RE, assertJobId, beat, cancelRequested, claimJob, createJob, finishJob, jobPaths, latestConversationJob,
@@ -12,7 +13,7 @@ import {
 } from "../plugins/agy/scripts/lib/jobs.mjs";
 import { IS_WIN, findOnPath } from "../plugins/agy/scripts/lib/paths.mjs";
 import * as ledger from "../plugins/agy/scripts/lib/ledger.mjs";
-import { encodeProjectDir, pickTranscript, validateSource } from "../plugins/agy/scripts/lib/transcript.mjs";
+import { claudeSessionInfo, currentClaudeSession, pickTranscript, validateSource } from "../plugins/agy/scripts/lib/transcript.mjs";
 import { SESSION_HOOK, tempDir } from "./helpers.mjs";
 
 test("buildArgs: short prompts on argv, long ones via stdin; flags in place", () => {
@@ -56,31 +57,49 @@ test("findOnPath searches only absolute PATH entries and never the current worki
   assert.equal(findOnPath("fakeagy", dir), join(dir, exeName));
 });
 
-test("parseConversationList distinguishes complete lists, seconds, titles containing 'No saved conversations' and partial rows", () => {
+test("parseConversationList: rows by leading UUID, empty list by its first line, raw output otherwise", () => {
   const table = [
     "ID                                    SIZE     MODIFIED             STATUS  TITLE",
     "11111111-2222-3333-4444-555555555555  0.5 MB   2026-11-28 10:17:05  DONE    No saved conversations bug",
     "22222222-2222-3333-4444-555555555555  0B       2026-11-28 10:17:55  DONE    empty",
   ].join("\n");
   const res = parseConversationList(table);
-  assert.equal(res.complete, true);
+  assert.equal(res.ok, true);
   assert.equal(res.map.size, 2, "title containing 'No saved conversations' does not empty the list");
+  assert.deepEqual(res.unreadRows, []);
   const c1 = res.map.get("11111111-2222-3333-4444-555555555555");
   const c2 = res.map.get("22222222-2222-3333-4444-555555555555");
   assert.equal(c1.size, "0.5 MB");
   assert.equal(c2.size, "0B");
   assert.ok(c2.modifiedAt > c1.modifiedAt, "seconds precision is preserved");
 
-  const empty = parseConversationList("No saved conversations.");
-  assert.equal(empty.complete, true);
-  assert.equal(empty.map.size, 0);
+  // Rows are found without the header too (only the leading UUID is required).
+  assert.equal(parseConversationList(table.split("\n").slice(1).join("\n")).map.size, 2);
 
-  const partial = parseConversationList([
-    "ID                                    SIZE     MODIFIED          STATUS  TITLE",
-    "11111111-2222-3333-4444-555555555555  weird-format-line-that-fails-regex",
-  ].join("\n"));
-  assert.equal(partial.complete, false, "unparsed data rows mark list incomplete");
-  assert.equal(parseConversationList("unexpected error output"), null);
+  for (const text of ["No saved conversations found.", "No saved conversations.", "no conversations\nRun agy to start one."]) {
+    const empty = parseConversationList(text);
+    assert.equal(empty.ok, true, text);
+    assert.equal(empty.map.size, 0, text);
+  }
+
+  // A row whose fields cannot be read still proves the conversation exists, without a time.
+  const odd = "11111111-2222-3333-4444-555555555555  weird-format-line-that-fails-regex";
+  const partial = parseConversationList(["ID  SIZE  MODIFIED  STATUS  TITLE", odd].join("\n"));
+  assert.equal(partial.ok, true);
+  assert.equal(partial.map.get("11111111-2222-3333-4444-555555555555").modifiedAt, null);
+  assert.deepEqual(partial.unreadRows, [odd]);
+
+  // Neither rows nor a leading "no ... conversations" line: unrecognized, with the raw text.
+  for (const text of ["unexpected error output", "", "Warning: update available\nNo saved conversations found."]) {
+    const bad = parseConversationList(text);
+    assert.equal(bad.ok, false, JSON.stringify(text));
+    assert.equal(bad.reason, "unrecognized");
+    assert.equal(bad.raw, text);
+  }
+  assert.match(describeListProblem({ ok: false, reason: "unrecognized", raw: "line one\nline two" }), /does not recognize\. agy printed:\n {4}line one\n {4}line two$/);
+  assert.match(describeListProblem({ ok: false, reason: "unrecognized", raw: "" }), /printed nothing/);
+  assert.match(describeListProblem({ ok: false, reason: "failed", detail: "exit 1: boom" }), /could not be read \(exit 1: boom\)/);
+  assert.equal(describeListProblem({ ok: true, map: new Map(), unreadRows: [] }), "");
 });
 
 test("transient errors", () => {
@@ -187,20 +206,28 @@ test("ledger: track, touch, resolveIds, annotate, reconcileMissing and one-time 
   assert.equal(ledger.resolveIds(["aaa"]).errors.length, 1, "prefix < 6 rejected");
 
   const agyMap = new Map([[id1, { size: "1.2 MB", modifiedAt: Date.now(), status: "DONE", title: "x" }]]);
-  // Incomplete list must NOT mark missing entries for removal.
-  const partialAnn = ledger.annotate(ledger.list(), { map: agyMap, complete: false });
-  assert.equal(ledger.reconcileMissing(partialAnn), 0);
+  // A list that failed or was not recognized says nothing: no entry is marked missing.
+  for (const bad of [{ ok: false, reason: "unrecognized", raw: "?" }, { ok: false, reason: "failed", detail: "exit 1" }, null]) {
+    const badAnn = ledger.annotate(ledger.list(), bad);
+    assert.ok(badAnn.every((c) => !c.missing && !c.activityKnown && c.activeSource === "plugin"));
+    assert.equal(ledger.reconcileMissing(badAnn), 0);
+  }
   assert.equal(ledger.isTracked(id2), true);
+
+  // A row without a readable time proves existence but gives no activity.
+  const noTime = ledger.annotate(ledger.list(), { ok: true, map: new Map([[id1, { size: null, modifiedAt: null }], [id2, { size: null, modifiedAt: null }]]), unreadRows: [] });
+  assert.ok(noTime.every((c) => !c.missing && !c.activityKnown && !c.continuedOutside));
 
   // Entries created concurrently around/after queriedAt are not marked missing.
   const id3 = "cccccccc-1111-2222-3333-444444444444";
   const queriedAt = Date.now() - 1000;
   ledger.track({ id: id3, workspace: "/w", claudeSession: "s1", kind: "ask", preview: "fresh", jobId: "j3", at: new Date().toISOString() });
-  const ann = ledger.annotate(ledger.list(), { map: agyMap, complete: true }, { queriedAt });
+  const ann = ledger.annotate(ledger.list(), { ok: true, map: agyMap, unreadRows: [] }, { queriedAt });
   const a1 = ann.find((c) => c.id === id1);
   const a2 = ann.find((c) => c.id === id2);
   const a3 = ann.find((c) => c.id === id3);
   assert.equal(a1.continuedOutside, true);
+  assert.equal(a1.activityKnown, true);
   assert.equal(a1.missing, false);
   assert.equal(a2.missing, true);
   assert.equal(a3.missing, false, "concurrently created entry is not marked missing");
@@ -216,50 +243,64 @@ test("ledger: track, touch, resolveIds, annotate, reconcileMissing and one-time 
   delete process.env.AGY_CC_HOME;
 });
 
-test("transcript picking: hook env wins, ambiguous recent sessions rejected, symlinks rejected", () => {
+test("session id: Claude Code's variable first, then the hook's", () => {
+  const saved = { a: process.env.CLAUDE_CODE_SESSION_ID, b: process.env.AGY_CC_CLAUDE_SESSION };
+  delete process.env.CLAUDE_CODE_SESSION_ID;
+  delete process.env.AGY_CC_CLAUDE_SESSION;
+  assert.deepEqual(claudeSessionInfo(), { id: null, source: null });
+  process.env.AGY_CC_CLAUDE_SESSION = "from-hook";
+  assert.deepEqual(claudeSessionInfo(), { id: "from-hook", source: "the plugin's SessionStart hook" });
+  process.env.CLAUDE_CODE_SESSION_ID = "from-claude";
+  assert.deepEqual(claudeSessionInfo(), { id: "from-claude", source: "Claude Code" });
+  assert.equal(currentClaudeSession(), "from-claude");
+  for (const [k, v] of [["CLAUDE_CODE_SESSION_ID", saved.a], ["AGY_CC_CLAUDE_SESSION", saved.b]]) {
+    if (v === undefined) delete process.env[k]; else process.env[k] = v;
+  }
+});
+
+test("transcript picking: --source is validated; otherwise only the hook's path, never a guess", () => {
   const cfg = tempDir();
   process.env.CLAUDE_CONFIG_DIR = cfg;
   delete process.env.AGY_CC_TRANSCRIPT;
-  const project = tempDir();
-  const enc = encodeProjectDir(project);
-  assert.match(enc, /^[A-Za-z0-9-]+$/);
-  const dir = join(cfg, "projects", enc);
+  const dir = join(cfg, "projects", "some-project");
   mkdirSync(dir, { recursive: true });
   const f1 = join(dir, "old.jsonl");
   const f2 = join(dir, "new.jsonl");
   writeFileSync(f1, "{}\n");
   writeFileSync(f2, "{}\n");
-  const now = Date.now() / 1000;
-  // Both written recently -> ambiguous.
-  utimesSync(f1, now - 60, now - 60);
-  utimesSync(f2, now, now);
-  assert.throws(() => pickTranscript({ dirs: [project] }), /Several Claude Code sessions/);
 
-  // Hook path disambiguates.
+  // No hook path: no transcript, even when the project has transcripts.
+  const none = pickTranscript();
+  assert.equal(none.path, null);
+  assert.match(none.why, /did not report/);
+
+  // The hook's path is used as given.
   process.env.AGY_CC_TRANSCRIPT = f1;
-  assert.equal(pickTranscript({ dirs: [project] }).path, f1);
+  assert.deepEqual(pickTranscript(), { path: f1, how: "this Claude Code session" });
+  // A missing file or a non-.jsonl path gives no transcript instead of a guess.
+  process.env.AGY_CC_TRANSCRIPT = join(dir, "gone.jsonl");
+  assert.match(pickTranscript().why, /not found at/);
+  const txt = join(dir, "notes.txt");
+  writeFileSync(txt, "x");
+  process.env.AGY_CC_TRANSCRIPT = txt;
+  assert.match(pickTranscript().why, /not a regular \.jsonl file/);
   delete process.env.AGY_CC_TRANSCRIPT;
 
-  // Single recent transcript passed twice ([cwd, root] when cwd === root) must NOT trigger ambiguity.
-  const soloProject = tempDir();
-  const soloDir = join(cfg, "projects", encodeProjectDir(soloProject));
-  mkdirSync(soloDir, { recursive: true });
-  const soloFile = join(soloDir, "only.jsonl");
-  writeFileSync(soloFile, "{}\n");
-  assert.equal(pickTranscript({ dirs: [soloProject, soloProject] }).path, soloFile);
-
-  // Older than 2h -> newest wins unambiguously.
-  utimesSync(f1, now - 3 * 3600, now - 3 * 3600);
-  assert.equal(pickTranscript({ dirs: [project] }).path, f2);
-
-  // Outside path and symlink rejected.
+  // --source wins and is fully validated: inside the projects folder, a regular file.
+  assert.deepEqual(pickTranscript({ source: f2 }), { path: f2, how: "given with --source" });
   const outside = join(tempDir(), "x.jsonl");
   writeFileSync(outside, "{}\n");
-  assert.throws(() => validateSource(outside), /must be inside/);
+  assert.throws(() => pickTranscript({ source: outside }), /must be inside/);
+  assert.throws(() => validateSource(join(dir, "gone.jsonl")), /not found/);
   const link = join(dir, "link.jsonl");
   let madeLink = false;
   try { symlinkSync(outside, link); madeLink = true; } catch {}
-  if (madeLink) assert.throws(() => validateSource(link), /regular file, not a link/);
+  if (madeLink) {
+    assert.throws(() => validateSource(link), /regular file, not a link/);
+    process.env.AGY_CC_TRANSCRIPT = link;
+    assert.equal(pickTranscript().path, null, "a link from the hook is not followed");
+    delete process.env.AGY_CC_TRANSCRIPT;
+  }
 
   delete process.env.CLAUDE_CONFIG_DIR;
 });
@@ -289,7 +330,8 @@ test("agyVersion and listModels honor sub-second remaining budgets without ampli
     assert.equal(agyVersion(slow, { deadline: Date.now() - 100 }), null);
     const mExp = listModels(slow, { force: true, deadline: Date.now() - 100 });
     assert.equal(mExp.live, false);
-    assert.match(mExp.error, /Timed out/);
+    assert.equal(mExp.state, "failed");
+    assert.match(mExp.error, /timed out/);
 
     // Short positive budget (80 ms) must not be amplified to 1000 ms.
     const t0 = Date.now();
@@ -299,11 +341,23 @@ test("agyVersion and listModels honor sub-second remaining budgets without ampli
     const t1 = Date.now();
     const mShort = listModels(slow, { force: true, timeoutMs: 80 });
     assert.equal(mShort.live, false);
+    assert.equal(mShort.state, "failed");
+    assert.match(mShort.error, /timed out/);
     assert.ok(Date.now() - t1 < 800, "listModels did not amplify timeout to 1000 ms");
   } finally {
     if (prevHome === undefined) delete process.env.AGY_CC_HOME;
     else process.env.AGY_CC_HOME = prevHome;
   }
+});
+
+test("agyVersion reads stdout of a successful call only", () => {
+  const dir = tempDir();
+  const ok = join(dir, "ok-agy.mjs");
+  const fail = join(dir, "fail-agy.mjs");
+  writeFileSync(ok, "console.log('agy 1.5.20');\n");
+  writeFileSync(fail, "process.stdout.write('1.2.3'); process.stderr.write('update to 9.9.9 failed\\n'); process.exit(1);\n");
+  assert.equal(agyVersion(ok), "1.5.20");
+  assert.equal(agyVersion(fail), null, "a failed call gives no version, whatever it printed");
 });
 
 test("findAgy resolves relative AGY_BIN to an absolute path immediately", () => {

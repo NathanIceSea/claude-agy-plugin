@@ -78,6 +78,7 @@ for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
   delete cleanEnv[k];
 }
 delete cleanEnv.AGY_CC_SANDBOX;
+delete cleanEnv.CLAUDE_CODE_SESSION_ID;
 delete cleanEnv.AGY_CC_CLAUDE_SESSION;
 delete cleanEnv.AGY_CC_TRANSCRIPT;
 const env = { ...cleanEnv, AGY_CC_HOME: home, CLAUDE_CONFIG_DIR: claudeCfg };
@@ -110,7 +111,9 @@ const gap = async () => {
 };
 
 function resetRepo() {
-  rmSync(repo, { recursive: true, force: true });
+  // agy's background updater (started at most every 15 minutes) runs in the workspace and
+  // holds the folder for a while on Windows, so a busy folder is retried.
+  rmSync(repo, { recursive: true, force: true, maxRetries: 30, retryDelay: 2000 });
   mkdirSync(repo, { recursive: true });
   const files = {
     "calc.js": "export function add(a, b) {\n  return a - b; // BUG\n}\n",
@@ -223,7 +226,8 @@ async function main() {
       await gap();
       const r = await companion(["setup", "--probe"]);
       console.log(r.out.trim().split("\n").map((l) => `    ${l}`).join("\n"));
-      check("setup-probe", /sign-in: OK/.test(r.out), "signed in");
+      check("setup-probe", /^agy version: \d+\.\d+\.\d+/m.test(r.out), "agy's version read");
+      check("setup-probe", /model list: OK \(\d+ models, agy signed in/.test(r.out), "model list read live (signed in)");
       check("setup-probe", /sandbox: available \(the probe command ran/.test(r.out), "sandbox confirmed via run_command tool");
     }
 
@@ -384,19 +388,17 @@ async function main() {
       resetRepo();
       const projDir = join(claudeCfg, "projects", resolve(repo).replace(/[^A-Za-z0-9]/g, "-"));
       mkdirSync(projDir, { recursive: true });
-      writeFileSync(join(projDir, "smoke-session.jsonl"), [
+      const transcript = join(projDir, "smoke-session.jsonl");
+      writeFileSync(transcript, [
         { type: "user", message: { role: "user", content: "Fix add() in calc.js." } },
         { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "Found the bug: it subtracts. Next: fix it and run npm test." }] } },
       ].map((l) => JSON.stringify(l)).join("\n") + "\n");
       await gap();
-      // A handoff runs in the background by default: start it, wait for the job, fetch the result.
-      const started = await companion(["transfer"], "Goal: fix add() in calc.js. State: bug found (subtracts), not fixed yet. Next: fix and run npm test.");
-      const jobId = /Started background job (\S+)/.exec(started.out)?.[1];
-      check("transfer", Boolean(jobId), "handoff started in the background by default");
-      if (jobId) await companion(["status", jobId, "--wait"], undefined, "transfer");
-      const r = jobId ? await companion(["result", jobId], undefined, "transfer") : started;
+      // A handoff runs attached like every run command. There is no session hook in
+      // this run, so the transcript is given with --source.
+      const r = await companion(["transfer"], `--source "${transcript}" Goal: fix add() in calc.js. State: bug found (subtracts), not fixed yet. Next: fix and run npm test.`);
       const cont = /agy --conversation ([0-9a-f-]{36}) --add-dir "([^"]+)"/.exec(r.out);
-      check("transfer", Boolean(cont), "continue command in the job's result");
+      check("transfer", Boolean(cont), "continue command at the end of the handoff");
       check("transfer", status() === "", "no files changed");
 
       // The user then continues in agy directly, under their own settings (here: edits
@@ -412,6 +414,19 @@ async function main() {
         check("transfer-continue", /return a \+ b/.test(readFileSync(join(repo, "calc.js"), "utf8")), "calc.js fixed in the user's own turn");
         check("transfer-continue", !/read[- ]only|只读/i.test(reply), "the reply does not claim the session is still read-only");
       }
+    }
+
+    // agy's real conversation list read through the plugin (no model call, no quota): every
+    // tracked conversation shows agy's own time and size, with no note about the list.
+    const ledgerFile = join(home, "conversations.json");
+    const tracked = existsSync(ledgerFile) ? Object.keys(JSON.parse(readFileSync(ledgerFile, "utf8")).conversations || {}) : [];
+    if (tracked.length) {
+      console.log("\n[conversations] the plugin reads agy's real conversation list");
+      const r = await companion(["conversations"], "--all");
+      console.log(r.out.trim().split("\n").map((l) => `    ${l}`).join("\n"));
+      check("conversations", r.code === 0 && !/^Note:/m.test(r.out), "agy's list recognized");
+      check("conversations", tracked.every((id) => r.out.includes(id.slice(0, 8))), `all ${tracked.length} tracked conversation(s) listed`);
+      check("conversations", !/\(plugin\)/.test(r.out) && !/  \?\s*$/m.test(r.out), "agy's time and size read for each");
     }
   } finally {
     cleanupConversations();

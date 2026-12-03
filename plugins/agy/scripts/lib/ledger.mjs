@@ -2,7 +2,7 @@
 // responsible for cleaning up. Only conversations a plugin run opened are recorded:
 // never a handoff (it belongs to the user) and never an external conversation continued
 // with --resume. An entry leaves the ledger when the conversation is deleted, released
-// (control handed to the user), or found missing from agy's own list.
+// (control handed to the user), or found missing from a recognized agy list.
 import { join } from "node:path";
 import { dataDir, ensureDir, readJson, writeJson } from "./paths.mjs";
 import { withLock } from "./jobs.mjs";
@@ -94,25 +94,28 @@ export function resolveIds(inputs) {
 }
 
 /**
- * Combine ledger entries with agy's own list. `agyList` is { map, complete } from
- * listAgyConversations, or null when it could not be read. Entries created
- * concurrently around or after `queriedAt` are never marked missing.
+ * Combine ledger entries with agy's own list (the result of listAgyConversations). Only a
+ * recognized list (ok) says anything about agy: an entry missing from it is gone, and a
+ * row with a readable modification time gives the conversation's last activity
+ * (activityKnown). Otherwise the plugin's own times are used and nothing is marked
+ * missing. Entries created concurrently around or after `queriedAt` are never marked missing.
  */
 export function annotate(entries, agyList, { queriedAt = null } = {}) {
-  const map = agyList?.map || null;
-  const complete = Boolean(agyList?.complete);
+  const map = agyList?.ok ? agyList.map : null;
   return entries.map((c) => {
     const a = map ? map.get(c.id) : undefined;
     const pluginAt = Date.parse(c.lastUsedAt);
     const createdAt = Date.parse(c.createdAt);
     const tooNew = queriedAt != null && Number.isFinite(createdAt) && createdAt >= queriedAt - 5000;
+    const agyAt = a && Number.isFinite(a.modifiedAt) ? a.modifiedAt : null;
     return {
       ...c,
-      missing: Boolean(map && complete) && !a && !tooNew,
+      missing: Boolean(map) && !a && !tooNew,
       size: a ? a.size : null,
-      lastActiveAt: a ? Math.max(a.modifiedAt, pluginAt) : pluginAt,
-      activeSource: a ? "agy" : "plugin",
-      continuedOutside: Boolean(a) && a.modifiedAt > pluginAt + OUTSIDE_MARGIN_MS,
+      lastActiveAt: agyAt != null ? Math.max(agyAt, pluginAt) : pluginAt,
+      activeSource: agyAt != null ? "agy" : "plugin",
+      activityKnown: agyAt != null,
+      continuedOutside: agyAt != null && agyAt > pluginAt + OUTSIDE_MARGIN_MS,
     };
   });
 }
@@ -146,7 +149,7 @@ function pendingFile() { return join(dataDir(), "pending-clean.json"); }
 
 export function savePending(items, scope) {
   ensureDir(dataDir());
-  const normalized = items.map((x) => ({ id: x.id, lastActiveAt: x.lastActiveAt ?? null, size: x.size ?? null }));
+  const normalized = items.map((x) => ({ id: x.id, lastActiveAt: x.lastActiveAt ?? null, size: x.size ?? null, activityKnown: Boolean(x.activityKnown) }));
   return withLock(lockDir(), () => {
     const token = Math.random().toString(36).slice(2, 8);
     writeJson(pendingFile(), { token, items: normalized, scope, createdAt: new Date().toISOString() });

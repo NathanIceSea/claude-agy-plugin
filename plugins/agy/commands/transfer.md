@@ -1,10 +1,10 @@
 ---
 description: Hand the current work over to agy (Google Antigravity) so you can continue it in an agy session (read-only first turn)
-argument-hint: "[--foreground] [--source <session.jsonl>] [--model <m>] [--effort <e>] [--timeout <s>] [--allow-sensitive] [anything the handoff should stress]"
+argument-hint: "[--detach] [--source <session.jsonl>] [--model <m>] [--effort <e>] [--timeout <s>] [--allow-sensitive] [anything the handoff should stress]"
 allowed-tools: Bash(node:*), Write
 ---
 
-Start a new agy conversation that picks up the current work. agy cannot import a Claude Code session, so the first turn runs read-only (`--write`, `--auto` and `--resume` are rejected) with a handoff brief plus a copy of a Claude Code session transcript: `--source` if given, else this session's transcript (provided by the plugin's SessionStart hook), else this project's newest transcript when unambiguous. agy is told that the read-only level covers only this first reply; when the user continues in a terminal, their own agy settings apply. Reading a whole transcript can take a while, so the handoff runs in the background by default; `--foreground` waits for it instead (at most 9 minutes).
+Start a new agy conversation that picks up the current work. agy cannot import a Claude Code session, so the first turn runs read-only (`--write`, `--auto` and `--resume` are rejected) with a handoff brief plus a copy of a Claude Code session transcript: `--source` if given, else this session's transcript as Claude Code reported it to the plugin's SessionStart hook. Without either, the handoff relies on the brief alone and says so. agy is told that the read-only level covers only this first reply; when the user continues in a terminal, their own agy settings apply.
 
 Raw arguments:
 
@@ -29,7 +29,7 @@ Then:
 
 - Get a fresh input file path: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" new-input`
 - Write to that path: the leading `--flags` from the raw arguments (if any) on the first line, a blank line, then the brief.
-- Run it, with a Bash timeout of 600000 ms: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" transfer --input "<path>"`
-- With `--foreground`, the output is the handoff itself; show it as it is.
-- Otherwise it prints a background job id. Tell the user the job id, then wait for it with a Bash timeout of 600000 ms: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" status <id> --wait`. When it reports `done` or `failed`, run `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" result <id>` and show the output as it is. If it is still running, say so and that `/agy:result <id>` shows the handoff once it finishes.
+- Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" transfer --input "<path>"`:
+  - without `--detach`, as a Bash background task (`run_in_background`) with no timeout; Claude Code reports when it ends, then show its output as it is;
+  - with `--detach`, in the foreground: it returns a job id at once. Show the job id and the `/agy:status` and `/agy:result` commands; the result is the handoff.
 - The handoff ends with the `agy --conversation …` command the user runs in a terminal to continue. The plugin does not track or clean up handoff conversations.
