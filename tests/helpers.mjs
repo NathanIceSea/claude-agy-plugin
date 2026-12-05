@@ -88,7 +88,7 @@ export function fakeEnv(extra = {}) {
   const base = cleanGitEnv();
   // Tests run inside a Claude Code session may inherit its session variables.
   delete base.CLAUDE_CODE_SESSION_ID;
-  delete base.AGY_CC_CLAUDE_SESSION;
+  delete base.AGY_CC_CLAUDE_SESSION_ID;
   delete base.AGY_CC_TRANSCRIPT;
   return {
     home,

@@ -3,23 +3,23 @@
 //
 //   run commands   ask | plan | research | review | adversarial-review | rescue | transfer
 //   jobs           status | result | cancel
-//   conversations  conversations [list|show|clean|release] | cleanup
+//   conversations  conversations [list|show|clean|release|delete] | cleanup
 //   models         models | model
 //   maintenance    setup | install | update | new-input | help
 //
 // Every command takes `--input <file>`: a file holding the user's raw arguments. The file
 // is read and deleted; its contents never pass through a shell command line.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { constants as osConstants, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { ArgError, SPECS, parseArgv, parseDuration, parseSeconds, parseWithSpec, splitInput, tokenize } from "./lib/args.mjs";
-import { buildPolicy, buildSettings, protectsSensitive, resolveLevel } from "./lib/access.mjs";
+import { ArgError, SPECS, UUID_RE, parseArgv, parseDuration, parseSeconds, parseWithSpec, splitInput, splitRunArgv, tokenize } from "./lib/args.mjs";
+import { buildPolicy, buildSettings, invalidRulePathReason, isValidRulePath, resolveLevel } from "./lib/access.mjs";
 import {
   MIN_AGY_VERSION, MIN_ATTEMPT_SEC, agySync, agyVersion, compareSemver, currentAgyModel, describeFailure, describeListProblem,
-  findAgy, listAgyConversations, listModels, quoteOutput, runAgy, saveSandboxProbe, sandboxStatus,
+  findAgy, forceStop, listAgyConversations, listModels, quoteOutput, runAgy, saveSandboxProbe, sandboxStatus,
 } from "./lib/agy.mjs";
 import {
   JOB_ID_RE, appendLog, assertJobId, beat, cancelRequested, claimJob, createJob, finishJob, isActive, jobPaths,
@@ -27,11 +27,11 @@ import {
   requestCancel, reserveJobId, HEARTBEAT_MS,
 } from "./lib/jobs.mjs";
 import * as ledger from "./lib/ledger.mjs";
-import { aliasesFor, clearModelCache, modelEffortLabel, needsModelList, resolveModel } from "./lib/models.mjs";
+import { aliasesFor, clearModelCache, modelEffortLabel, modelSlug, needsModelList, readModelCache, resolveModel } from "./lib/models.mjs";
 import { IS_WIN, canonicalPath, dataDir, envWithSanitizedPath, findCurl, findInstallShell, inspectGitPaths, readConfig, readJson, workspaceRoot, writeConfig, writeJson } from "./lib/paths.mjs";
 import { ROLES, composeFollowUp, composePrompt, continuationRequest, labelLine } from "./lib/prompts.mjs";
 import { renderFooter, renderReview, structuredFrom } from "./lib/render.mjs";
-import { invalidRulePathReason, isValidRulePath, makePathMatcher, patternsText, scanSensitive, sensitiveRules } from "./lib/sensitive.mjs";
+import { isSecretPath } from "./lib/sensitive.mjs";
 import { claudeSessionInfo, copyTranscript, currentClaudeSession, pickTranscript } from "./lib/transcript.mjs";
 import { changeSummary, collectReviewDiff, diffSnapshots, isSecretEntry, snapshot } from "./lib/workspace.mjs";
 
@@ -42,7 +42,7 @@ const RUN_KINDS = ["ask", "plan", "research", "review", "adversarial-review", "r
 const DEFAULT_LEVEL = { ask: "read", plan: "read", research: "read", review: "read", "adversarial-review": "read", rescue: "write", transfer: "read" };
 /** `status --wait` is a quick command run in the foreground: it waits at most this long, counted from start. */
 const STATUS_WAIT_SEC = 540;
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const INPUT_DIR_PREFIX = "agy-cc-input-";
 /** Footer reminder once this many tracked conversations are older than a week. */
 const CLEANUP_NUDGE_COUNT = 50;
 
@@ -61,20 +61,23 @@ function readInputFile(transport) {
   const file = resolve(transport.input);
   let raw;
   try { raw = readFileSync(file, "utf8"); } catch (e) { throw new UserError(`Cannot read input file ${file}: ${e.message}`); }
-  try { unlinkSync(file); } catch {}
+  try {
+    unlinkSync(file);
+    if (basename(file) === "input.txt" && basename(dirname(file)).startsWith(INPUT_DIR_PREFIX)) rmdirSync(dirname(file));
+  } catch {}
   return raw;
 }
 
-/** Run commands: leading flags (argv, then the input file) and the request text. */
+/** Run commands: options and a literal request from either input source. */
 function readRunInput(sub, transport, tokens) {
   const spec = SPECS[sub];
-  const fromArgv = parseWithSpec(tokens, spec, { stopAtText: true });
+  const fromArgv = splitRunArgv(tokens, spec);
   const fromFile = splitInput(readInputFile(transport), spec);
   const flags = { ...fromFile.flags, ...fromArgv.flags };
   const levels = ["read", "write", "auto"].filter((l) => flags[l]);
   if (levels.length > 1) throw new ArgError(`Choose one access level, not ${levels.map((l) => `--${l}`).join(" and ")}.`);
-  const text = [fromFile.text, fromArgv.rest.join(" ")].filter(Boolean).join("\n").trim();
-  return { flags, text };
+  if (fromFile.text && fromArgv.text) throw new ArgError("Give --prompt in argv or in the input file, not both.");
+  return { flags, text: fromFile.text || fromArgv.text };
 }
 
 /** Admin commands: every token (argv and input file) must be a known flag or positional. */
@@ -86,14 +89,10 @@ function readAdminInput(sub, transport, tokens) {
 function resolveConversation(root, flags, claudeSession) {
   if (!flags.resume) return { conversation: null, previous: null };
   if (typeof flags.resume === "string") {
-    if (UUID_RE.test(flags.resume)) {
-      const id = flags.resume.toLowerCase();
-      return { conversation: id, previous: listJobs(root).find((j) => j.conversationId === id) || null };
-    }
-    const job = readJob(root, flags.resume);
-    if (!job || !job.conversationId) throw new UserError(`Job ${flags.resume} has no agy conversation to resume.`);
-    if (job.conversationDeleted) throw new UserError(`The conversation of job ${flags.resume} was deleted.`);
-    return { conversation: job.conversationId, previous: job };
+    const { ids, errors } = ledger.resolveIds([flags.resume], { allowExternal: true });
+    if (errors.length) throw new UserError(errors.join("\n"));
+    const id = ids[0];
+    return { conversation: id, previous: listJobs(root).find((j) => j.conversationId === id && !j.conversationDeleted) || null };
   }
   // A bare --resume stays inside the current Claude Code session when it is known.
   const job = latestConversationJob(root, { claudeSession, exclude: (j) => j.kind === "transfer" });
@@ -112,15 +111,23 @@ function resolveModelFor(exe, flags, notes) {
   const cfg = readConfig();
   const input = flags.model || cfg.defaultModel || null;
   const effort = flags.effort || (!flags.model ? cfg.defaultEffort : null) || null;
-  let models = [];
+  let models = readModelCache()?.models || [];
   let list = null;
   if (needsModelList(input, effort)) {
     list = listModels(exe, { timeoutMs: 60000 });
     models = list.models;
     if (list.stale) notes.push(`agy's model list could not be read just now (${list.error}); the cached list was used`);
   }
-  try { return resolveModel(input, models, effort); } catch (e) {
-    throw new UserError(list && !list.models.length ? `${e.message}\nagy's model list could not be read (${list.error}).` : e.message);
+  // Where the model and effort come from, so the echo can mark defaults.
+  const modelSource = flags.model ? "option" : cfg.defaultModel ? "plugin" : "agy";
+  const effortSource = flags.effort ? "option" : "plugin";
+  try {
+    return { ...resolveModel(input, models, effort), modelSource, effortSource, requestedEffort: effort && String(effort).toLowerCase() };
+  } catch (e) {
+    const reset = !flags.model && cfg.defaultModel && !modelSlug(input)
+      ? "\nSet the plugin default again with /agy:model <slug>." : "";
+    const problem = list && !list.models.length ? `\nagy's model list could not be read (${list.error}).` : "";
+    throw new UserError(e.message + reset + problem);
   }
 }
 
@@ -136,16 +143,16 @@ function timeoutFor(flags) {
   return s;
 }
 
-function reviewMaterial(root, flags, sandbox, cfgSensitive, protect) {
+function reviewMaterial(root, flags, sandbox) {
   let summary;
   try { summary = changeSummary(root, { base: flags.base || null }); } catch (e) { throw new UserError(e.message); }
   if (!summary.files.length) throw new UserError(flags.base ? `Nothing to review: no committed changes since ${flags.base}.` : "Nothing to review: no uncommitted changes. Use --base <ref> to review a branch.");
-  const isSecret = protect ? makePathMatcher(cfgSensitive) : () => false;
-  const visible = summary.files.filter((f) => !isSecretEntry(f, isSecret));
+  const visible = summary.files.filter((f) => !isSecretEntry(f, isSecretPath));
   const omittedSecrets = summary.files.length - visible.length;
+  if (!visible.length) throw new UserError("Nothing to review: all changed files match secret-file names (" + omittedSecrets + ").");
   const list = visible.slice(0, 200).map((f) => `  ${f.status.padEnd(2)} ${f.path}`).join("\n") +
     (visible.length > 200 ? `\n  … and ${visible.length - 200} more` : "");
-  const head = `Scope: ${summary.label}\nChanged files (git status codes):\n${list || "  (none outside blocked secret paths)"}`;
+  const head = `Scope: ${summary.label}\nChanged files (git status codes):\n${list}`;
   if (sandbox) {
     const how = summary.range
       ? `Inspect the change yourself with read-only git commands, e.g. \`git diff --stat ${summary.range}\` and \`git diff ${summary.range} -- <file>\`, and read the files as needed.`
@@ -153,7 +160,7 @@ function reviewMaterial(root, flags, sandbox, cfgSensitive, protect) {
     return { material: [{ title: "Change under review", body: `${head}\n\n${how}` }], label: summary.label, omittedSecrets };
   }
   let d;
-  try { d = collectReviewDiff(root, summary, { isSecret }); } catch (e) { throw new UserError(e.message); }
+  try { d = collectReviewDiff(root, summary, { isSecret: isSecretPath }); } catch (e) { throw new UserError(e.message); }
   const notes = [];
   if (omittedSecrets) notes.push(`(${omittedSecrets} secret path(s) omitted)`);
   if (d.skipped.length) notes.push(`Not included: ${d.skipped.join(", ")}`);
@@ -177,36 +184,22 @@ function prepareRun(kind, cwd, flags, text) {
   // Each preparation step keeps its own time limit; the run as a whole has none.
   const root = resolveWorkspaceRoot(cwd, { timeout: 15000 });
   const version = agyVersion(exe, { timeoutMs: 20000 });
-  if (version && compareSemver(version, MIN_AGY_VERSION) < 0) notes.push(`agy ${version} is older than ${MIN_AGY_VERSION}; run /agy:update`);
+  if (version.state !== "ok") notes.push("could not read agy version; run /agy:setup for details");
+  else if (compareSemver(version.version, MIN_AGY_VERSION) < 0) notes.push(`agy ${version.version} is older than ${MIN_AGY_VERSION}; run /agy:update`);
 
   const sandbox = sandboxStatus(exe);
   if (!sandbox.available && level !== "auto") notes.push(`terminal sandbox not available (${sandbox.method}: ${sandbox.detail}); commands are disabled for this run`);
 
-  const cfg = readConfig();
-  const protect = protectsSensitive(level, flags);
-  let rules = [];
-  let patterns = null;
-  if (protect) {
-    let scan;
-    try { scan = scanSensitive(root, cfg.sensitive || {}); } catch (e) { throw new UserError(e.message); }
-    rules = sensitiveRules(scan).rules;
-    patterns = patternsText(cfg.sensitive || {});
-    if (scan.truncated) {
-      const why = scan.depthTruncated && scan.entryTruncated ? "depth and entry limits"
-        : scan.depthTruncated ? "depth limit" : "entry limit";
-      notes.push(`the secret-file scan stopped at its ${why}; deeper secret files may not be blocked`);
-    }
-  }
   let gitDirRules = [];
   let gitProtected = true;
   if (level === "write") {
     const g = inspectGitPaths(root, { timeout: 15000 });
     const unprotected = [];
-    const retryHint = "Ask the user whether to continue without .git write protection. If they agree, create a fresh input file with `new-input`, write `--allow-unprotected-git` plus the original arguments/brief, and re-run (or use `--auto`).";
+    const proceedHint = "Ask the user whether to continue without .git write protection. If they agree, use `new-input` and put `--allow-unprotected-git` before the original options and `--prompt`. Run the command with that input.";
     if (g.error) {
       gitProtected = false;
       if (!flags["allow-unprotected-git"]) {
-        throw new UserError(`WARNING: could not resolve git metadata directories (${g.error}), so .git write protection cannot be established.\n${retryHint}`);
+        throw new UserError(`WARNING: could not resolve git metadata directories (${g.error}), so .git write protection cannot be established.\n${proceedHint}`);
       }
       notes.push(`WARNING: running without .git write protection (user confirmed; git lookup failed: ${g.error})`);
     } else if (g.isRepo) {
@@ -217,7 +210,7 @@ function prepareRun(kind, cwd, flags, text) {
       if (unprotected.length) {
         gitProtected = false;
         if (!flags["allow-unprotected-git"]) {
-          throw new UserError(`WARNING: cannot write-protect the git path(s) because agy rejects paths with ${invalidRulePathReason(unprotected)}.\n${retryHint}`);
+          throw new UserError(`WARNING: cannot write-protect the git path(s) because agy rejects paths with ${invalidRulePathReason(unprotected)}.\n${proceedHint}`);
         }
         notes.push("WARNING: running without .git write protection (user confirmed)");
       }
@@ -225,11 +218,13 @@ function prepareRun(kind, cwd, flags, text) {
   }
 
   let settings;
-  try { settings = buildSettings({ level, sandbox: sandbox.available, sensitiveRules: rules, gitDirRules }); } catch (e) { throw new UserError(e.message); }
+  try { settings = buildSettings({ level, sandbox: sandbox.available, gitDirRules }); } catch (e) { throw new UserError(e.message); }
   const { conversation, previous } = resolveConversation(root, flags, claudeSession);
-  const policy = buildPolicy({ level, root, sandbox: sandbox.available, sensitivePatterns: patterns, replaces: Boolean(previous && previous.level && previous.level !== level), gitProtected });
+  const policy = buildPolicy({ level, root, sandbox: sandbox.available, replaces: Boolean(previous && previous.level && previous.level !== level), gitProtected });
   const model = resolveModelFor(exe, flags, notes);
-  const modelEffort = modelEffortLabel({ model: model.model, effort: model.effort, agyModel: model.model ? null : currentAgyModel() });
+  const agyModel = model.model ? null : currentAgyModel();
+  const { modelSource, effortSource, requestedEffort } = model;
+  const modelEffort = modelEffortLabel({ ...model, agyModel, models: readModelCache()?.models });
 
   let id = null;
   let paths = null;
@@ -251,7 +246,7 @@ function prepareRun(kind, cwd, flags, text) {
 
   try {
     if (kind === "review" || kind === "adversarial-review") {
-      const r = reviewMaterial(root, flags, sandbox.available, cfg.sensitive || {}, protect);
+      const r = reviewMaterial(root, flags, sandbox.available);
       material = r.material;
       request = text ? `Review the change above. Focus on: ${text}` : "Review the change above.";
       jsonSchemaPath = REVIEW_SCHEMA;
@@ -259,8 +254,8 @@ function prepareRun(kind, cwd, flags, text) {
       if (r.omittedSecrets && sandbox.available) {
         notes.push(`${r.omittedSecrets} secret path(s) in the review scope were omitted from the overview`);
       }
-    } else if (kind === "plan") {
-      if (!text && !conversation) throw new UserError("plan needs a problem brief.");
+    } else if (kind === "plan" && !conversation) {
+      if (!text) throw new UserError("plan needs a problem brief.");
       material = [{ title: "Problem brief", body: text }];
       request = "Write your independent plan for the task in the brief.";
     } else if (kind === "transfer") {
@@ -279,7 +274,7 @@ function prepareRun(kind, cwd, flags, text) {
         notes.push(`no session transcript was available (${pick.why}); the handoff relies on the brief alone`);
         request = "Read the brief. Reply with the goal, the current state, the decisions already made and the next steps you propose. Do not start the work yet.";
       }
-    } else if (!text) {
+    } else if (!text && !conversation) {
       throw new UserError(`${kind} needs a request.`);
     }
 
@@ -300,7 +295,8 @@ function prepareRun(kind, cwd, flags, text) {
     ensureReserved();
     writeJson(paths.settings, settings);
     writeJson(paths.spec, {
-      exe, kind, level, root, prompt, policy, model: model.model, effort: model.effort, modelEffort, conversation, addDirs, timeoutSec,
+      exe, kind, level, root, prompt, policy, model: model.model, effort: model.effort, modelEffort, agyModel,
+      modelSource, effortSource, requestedEffort, conversation, addDirs, timeoutSec,
       jsonSchemaPath, notes, claudeSession, preview, transcriptDir,
     });
     createJob(root, {
@@ -318,29 +314,33 @@ function prepareRun(kind, cwd, flags, text) {
   }
 }
 
+function answerText(r) {
+  return String(r.result?.response || "").trim() || String(r.text || "").trim();
+}
+
 function answerFrom(kind, r) {
+  const partial = String(r.text || "").trim();
+  const partialAnswer = partial ? "\n\nPartial answer:\n\n" + partial : "";
   if (r.cancelled) {
     const why = r.signal
       ? `The run was stopped: the process running it received ${r.signal} (for example, its Claude Code task was stopped).`
       : "The run was cancelled.";
-    const partial = String(r.text || "").trim();
-    return partial ? `${why}\n\nPartial answer:\n\n${partial}` : why;
+    return why + partialAnswer;
   }
   if (r.notStarted) return "agy was not started: no time was left before the deadline.";
   if (r.spawnError) return `agy could not be started: ${r.spawnError}`;
   const res = r.result;
   if (!res) {
-    const partial = String(r.text || "").trim();
     const tail = (r.stderr || "").trim().split(/\r?\n/).slice(-8).join("\n");
-    const why = r.timedOut ? "agy hit its time limit before finishing" : `agy finished without a result (exit ${r.exitCode})`;
-    return `${why}.${partial ? `\n\nPartial answer:\n\n${partial}` : ""}${tail ? `\n\n${tail}` : ""}`;
+    const why = r.timedOut ? "agy hit its time limit before finishing" : `agy finished without a result (${describeFailure({ status: r.exitCode, signal: r.signalCode })})`;
+    return `${why}.${partialAnswer}${tail ? `\n\n${tail}` : ""}`;
   }
-  if (res.status !== "SUCCESS") return `agy reported ${res.status}${res.error ? `: ${res.error}` : ""}`;
+  if (res.status !== "SUCCESS") return `agy reported ${res.status}${res.error ? `: ${res.error}` : ""}${partialAnswer}`;
   if (kind === "review" || kind === "adversarial-review") {
     const md = renderReview(structuredFrom(res));
     if (md) return md;
   }
-  const text = String(res.response || r.text || "").trim();
+  const text = answerText(r);
   if (text) return r.timedOut ? `${text}\n\n(agy hit its time limit; the answer may be incomplete)` : text;
   const tail = (r.stderr || "").trim().split(/\r?\n/).slice(-4).join("\n");
   return `agy returned no answer.${tail ? `\n\n${tail}` : ""}`;
@@ -368,21 +368,34 @@ async function executeJob(root, id) {
   // claimJob recorded the first heartbeat inside its lock.
   const heartbeat = setInterval(() => beat(root, id), HEARTBEAT_MS);
   let signal = null;
+  let agyPid = null;
+  let resuming = false;
+  let continued = false;
   const onSignal = (sig) => {
-    if (signal) process.exit(128 + (osConstants.signals[sig] || 0));
+    if (signal) {
+      forceStop(agyPid);
+      process.exit(128 + (osConstants.signals[sig] || 0));
+    }
     signal = sig;
     appendLog(root, id, `received ${sig}; stopping agy`);
-    try { requestCancel(root, id); } catch {}
   };
   for (const s of STOP_SIGNALS) process.on(s, onSignal);
   try {
     appendLog(root, id, `start ${spec.kind} · ${spec.modelEffort} · level ${spec.level}`);
     const deadline = spec.timeoutSec ? Date.now() + spec.timeoutSec * 1000 : null;
+    const models = readModelCache()?.models || [];
     const hooks = {
+      onSpawn: (pid) => {
+        agyPid = pid;
+        if (resuming) {
+          continued = true;
+          appendLog(root, id, "agy stopped after a blocked tool call; resuming once");
+        }
+      },
+      onExit: () => { if (IS_WIN) agyPid = null; },
       onEvent: (e) => {
-        if (e.kind === "init" && e.model) appendLog(root, id, `agy reports model ${e.model}`);
+        if (e.kind === "init" && e.model) appendLog(root, id, `agy reports model ${modelSlug(e.model, models) || e.model}`);
         else if (e.kind === "tool") appendLog(root, id, `${e.name} ${e.state}${e.error ? `: ${String(e.error).split("\n")[0].slice(0, 160)}` : ""}`);
-        else if (e.kind === "retry") appendLog(root, id, `retry ${e.attempt}: ${e.reason}`);
         else if (e.kind === "result") appendLog(root, id, `result ${e.status}`);
       },
       // Polled once a second while agy runs, so agy is stopped by its owner, never by a stored PID.
@@ -400,25 +413,25 @@ async function executeJob(root, id) {
       jsonSchemaPath: spec.jsonSchemaPath, deadline };
     let r = await runAgy(spec.exe, { ...base, prompt: spec.prompt, conversation: spec.conversation }, hooks);
     let denied = [...(r.result?.denied_actions || [])];
-    let continued = false;
     const convId = r.conversationId || spec.conversation;
-    const empty = r.result && r.result.status === "SUCCESS" && !String(r.result.response || "").trim();
-    if (empty && denied.length && convId && !r.timedOut && !r.cancelled) {
+    const empty = r.result?.status === "SUCCESS" && !answerText(r) && !r.result.structured_output;
+    if (empty && denied.length && convId && r.exitCode === 0 && !r.killFailed && !r.timedOut && !r.cancelled && !hooks.shouldStop()) {
       if (deadline == null || (deadline - Date.now()) / 1000 >= MIN_ATTEMPT_SEC) {
-        appendLog(root, id, "agy stopped after a blocked tool call; resuming once");
         const prompt = composeFollowUp({ policy: spec.policy, request: continuationRequest(denied) });
-        const r2 = await runAgy(spec.exe, { ...base, jsonSchemaPath: null, prompt, conversation: convId }, hooks, { retries: 0 });
-        denied = [...denied, ...(r2.result?.denied_actions || [])];
-        continued = true;
-        // The outcome is the second attempt's, failure included.
-        r = { ...r2, init: r2.init || r.init, conversationId: r2.conversationId || convId };
+        resuming = true;
+        const r2 = await runAgy(spec.exe, { ...base, jsonSchemaPath: null, prompt, conversation: convId }, hooks);
+        if (!r2.notStarted) {
+          denied = [...denied, ...(r2.result?.denied_actions || [])];
+          r = { ...r2, init: r2.init || r.init, conversationId: r2.conversationId || convId };
+        }
       } else {
         spec.notes.push("agy stopped after a blocked tool call, and too little time was left to resume it");
       }
     }
+    agyPid = null;
     if (r.killFailed) appendLog(root, id, "warning: process tree termination did not confirm exit");
     // After a stop signal, finish quickly instead of taking a second workspace snapshot.
-    const changes = signal ? undefined : diffSnapshots(before, safeSnapshot());
+    const changes = signal ? undefined : diffSnapshots(root, before, safeSnapshot(), { timeout: 15000 });
     const cid = r.conversationId || convId || null;
     // Track conversations a plugin run opened (never handoffs or external ones).
     if (cid && !spec.conversation && spec.kind !== "transfer") {
@@ -426,16 +439,16 @@ async function executeJob(root, id) {
     } else if (cid && spec.conversation) {
       ledger.touch(cid, { jobId: id });
     }
-    const cancelled = r.cancelled || cancelRequested(root, id);
+    const cancelled = Boolean(signal) || r.cancelled || cancelRequested(root, id);
     const status = r.result?.status || (r.spawnError ? "SPAWN_ERROR" : r.notStarted ? "NOT_STARTED" : "NO_RESULT");
     // The exit status decides, as for every agy command: a reported success with a non-zero
     // exit is kept as the answer but recorded as a failure.
     const reportedSuccess = !cancelled && status === "SUCCESS" && !r.timedOut;
     const ok = reportedSuccess && r.exitCode === 0;
     const notes = [...(spec.notes || [])];
-    if (reportedSuccess && !ok) notes.push(`agy reported success but exited with code ${r.exitCode}, so the run is recorded as failed`);
+    if (reportedSuccess && !ok) notes.push(`agy reported success but the process ended with ${describeFailure({ status: r.exitCode, signal: r.signalCode })}, so the run is recorded as failed`);
     if (r.stdinError) notes.push(`writing the prompt to agy failed (${r.stdinError})`);
-    if (r.killFailed) notes.push("stop was requested, but child process exit could not be confirmed");
+    if (r.killFailed) notes.push("the exit of agy's process tree could not be confirmed");
     const stale = ledger.list().filter((c) => Date.now() - Date.parse(c.lastUsedAt) > 7 * 86400000).length;
     if (stale >= CLEANUP_NUDGE_COUNT) notes.push(`${stale} agy conversations created by this plugin are older than a week; /agy:cleanup removes them`);
     let body = answerFrom(spec.kind, { ...r, cancelled, signal });
@@ -444,16 +457,20 @@ async function executeJob(root, id) {
       body += `\n\n---\nContinue with agy in a terminal, from ${root}:\n\n    agy --conversation ${cid}${addDir}\n\n` +
         "That interactive session uses your own agy settings; the plugin's access level applied only to this first turn. The plugin does not track or clean up this conversation.";
     }
+    const modelEffort = r.init?.model || spec.requestedEffort
+      ? modelEffortLabel({ model: spec.model, effort: spec.effort, agyModel: spec.agyModel, reported: r.init?.model, models,
+        modelSource: spec.modelSource, effortSource: spec.effortSource, requestedEffort: spec.requestedEffort ?? spec.effort }, notes)
+      : spec.modelEffort;
     const footer = renderFooter({
-      modelEffort: r.init?.model ? modelEffortLabel({ model: r.init.model, effort: spec.effort }) : spec.modelEffort,
+      modelEffort,
       level: spec.level, conversationId: cid, jobId: id,
       denied, changes, continued, timedOut: r.timedOut, status, notes,
     });
     const text = `${body}\n\n${footer}`.trim();
     writeFileSync(paths.out, text + "\n", { encoding: "utf8", mode: 0o600 });
     const final = finishJob(root, id, nonce, {
-      status: ok ? "done" : "failed", conversationId: cid, actualModel: r.init?.model || null, resultStatus: status,
-      timedOut: Boolean(r.timedOut), killFailed: Boolean(r.killFailed), denied, changes: changes ? changes.length : null, continued,
+      status: cancelled ? "cancelled" : ok ? "done" : "failed", conversationId: cid, actualModel: modelSlug(r.init?.model, models), modelEffort, resultStatus: status,
+      timedOut: Boolean(r.timedOut), killFailed: Boolean(r.killFailed), denied, changes: changes?.files.length ?? null, continued,
       summary: body.split(/\r?\n/).find((l) => l.trim())?.slice(0, 160) || "",
     });
     appendLog(root, id, `end ${final ? final.status : "unrecorded"}`);
@@ -516,8 +533,10 @@ function lastLogLine(root, id) {
 }
 
 async function cmdStatus(cwd, flags, positionals) {
-  const root = resolveWorkspaceRoot(cwd);
   const id = positionals[0];
+  if (id && flags.lines) throw new ArgError("--lines is for the job list. Use it without a job id.");
+  if (!id && flags.wait) throw new ArgError("--wait needs a job id.");
+  const root = resolveWorkspaceRoot(cwd);
   if (id) {
     if (!JOB_ID_RE.test(id)) throw new UserError(`Not a job id: ${id}`);
     let job = reconcile(root, readJob(root, id));
@@ -530,11 +549,10 @@ async function cmdStatus(cwd, flags, positionals) {
       }
     }
     const statusNote = job.cancelRequested && isActive(job) ? " (cancelling)"
-      : job.killFailed ? " (child exit not confirmed)" : "";
+      : job.killFailed ? " (exit unconfirmed)" : "";
     out(`${job.id}  ${job.kind}  level ${job.level}  ${job.status}${statusNote}  ${elapsed(job)}`);
     if (job.preview) out(`request: ${job.preview}`);
-    const modelEffort = job.actualModel ? modelEffortLabel({ model: job.actualModel, effort: job.effort }) : job.modelEffort;
-    if (modelEffort) out(modelEffort);
+    if (job.modelEffort) out(job.modelEffort);
     if (job.conversationId) out(`conversation: ${job.conversationId}`);
     if (isActive(job)) out(`latest: ${lastLogLine(root, id)}${flags.wait ? " (still running; check again later)" : ""}`);
     else out(`answer: /agy:result ${job.id}`);
@@ -569,8 +587,9 @@ function cmdResult(cwd, positionals) {
 }
 
 function cmdCancel(cwd, flags, positionals) {
-  const root = resolveWorkspaceRoot(cwd);
   const id = positionals[0];
+  if (id && flags.all) throw new ArgError("Choose a job id or --all.");
+  const root = resolveWorkspaceRoot(cwd);
   if (id && !JOB_ID_RE.test(id)) throw new UserError(`Not a job id: ${id}`);
   const active = listJobs(root).map((j) => reconcile(root, j)).filter((j) => isActive(j));
   if (!id && !flags.all) {
@@ -606,110 +625,93 @@ function fmtTime(ms) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-function describeConversation(c, active) {
+function describeConversation(c, active, fullId = false) {
   const flags = [active.has(c.id) ? "job running" : null, c.continuedOutside ? "continued outside the plugin" : null].filter(Boolean);
-  return `  ${c.id.slice(0, 8)}  ${c.kind.padEnd(18)} last active ${fmtTime(c.lastActiveAt)}${c.activeSource === "plugin" ? " (plugin)" : ""}` +
+  return `  ${fullId ? c.id + "  " : ""}${c.id.slice(0, 8)}  ${c.kind.padEnd(18)} last active ${fmtTime(c.lastActiveAt)}${c.activeSource === "plugin" ? " (plugin)" : fullId ? " (agy)" : ""}` +
     `  ${c.size || "?"}${flags.length ? `  [${flags.join(", ")}]` : ""}\n      ${c.preview || "(no preview)"}`;
 }
 
-/**
- * Delete conversations in agy and drop them from the ledger, re-checking before each
- * batch that no conversation was released, resumed or touched concurrently. A batch whose
- * delete command succeeds (exit 0) is deleted. When it fails, agy may have deleted none,
- * some or all of it (one unknown id makes agy reject the whole command), so the runtime
- * reads agy's list again: a conversation no longer in it is deleted, the rest failed.
- */
-function deleteConversations(exe, items) {
-  const failed = [];
-  const skipped = [];
+/** Delete confirmed UUIDs in batches. Only verified absences or successful deletes are dropped. */
+function deleteConversations(exe, ids) {
+  const initial = listAgyConversations(exe);
+  if (!initial.ok) out(`Note: ${describeListProblem(initial)}`);
+  const timeout = 120000;
   let deleted = 0;
-  const drop = (ids) => {
-    if (!ids.length) return;
-    ledger.remove(ids);
-    markConversationsDeleted(ids);
-    deleted += ids.length;
+  let failed = 0;
+  let skipped = 0;
+  const drop = (gone) => {
+    if (gone.length) {
+      ledger.remove(gone);
+      markConversationsDeleted(gone);
+    }
   };
-  for (let i = 0; i < items.length; i += 50) {
+  const recordSkip = (id, reason) => {
+    skipped++;
+    out(`Skipped ${id}: ${reason}.`);
+  };
+  const eligible = (batch) => {
     const active = activeConversationIds();
-    const batch = [];
-    for (const it of items.slice(i, i + 50)) {
-      const cur = ledger.get(it.id);
-      if (!cur || active.has(it.id) || (it.lastActiveAt != null && Date.parse(cur.lastUsedAt) > it.lastActiveAt)) {
-        skipped.push(it.id);
+    return batch.filter((id) => {
+      if (!ledger.isTracked(id)) recordSkip(id, "not managed by the plugin");
+      else if (active.has(id)) recordSkip(id, "a job is running");
+      else if (initial.ok && !initial.map.has(id)) {
+        drop([id]);
+        recordSkip(id, "already absent from agy's history");
+      } else return true;
+      return false;
+    });
+  };
+  const remove = (batch) => {
+    const r = agySync(exe, ["conversations", "clean", "--yes", ...batch], { encoding: "utf8", timeout });
+    return !r.error && r.status === 0 ? null : describeFailure(r, timeout);
+  };
+  const removed = (gone) => {
+    drop(gone);
+    deleted += gone.length;
+  };
+  const reportFailures = (remaining, error) => {
+    failed += remaining.length;
+    for (const id of remaining) out(`Failed to delete ${id}: ${error}`);
+  };
+  for (let i = 0; i < ids.length; i += 50) {
+    const batch = eligible(ids.slice(i, i + 50));
+    if (!batch.length) continue;
+    const error = remove(batch);
+    if (!error) { removed(batch); continue; }
+    if (initial.ok) {
+      const after = listAgyConversations(exe);
+      if (after.ok) {
+        removed(batch.filter((id) => !after.map.has(id)));
+        reportFailures(batch.filter((id) => after.map.has(id)), error);
         continue;
       }
-      batch.push(it.id);
+      out(`Note: ${describeListProblem(after)}`);
     }
-    if (!batch.length) continue;
-    const timeout = 120000;
-    const r = agySync(exe, ["conversations", "clean", "--yes", ...batch], { encoding: "utf8", timeout });
-    if (!r.error && r.status === 0) { drop(batch); continue; }
-    const failure = describeFailure(r, timeout);
-    const after = listAgyConversations(exe);
-    if (!after.ok) {
-      failed.push(...batch);
-      out(`agy's delete command failed (${failure}), and ${describeListProblem(after)}, so the plugin cannot tell which of these ${batch.length} were deleted; they stay tracked.`);
-      continue;
+    out(`agy's batch delete failed (${error}); trying eligible conversations individually.`);
+    for (const id of batch) {
+      if (!eligible([id]).length) continue;
+      const error = remove([id]);
+      if (error) reportFailures([id], error);
+      else removed([id]);
     }
-    const remaining = batch.filter((id) => after.map.has(id));
-    drop(batch.filter((id) => !after.map.has(id)));
-    failed.push(...remaining);
-    out(`agy's delete command failed (${failure}); ${batch.length - remaining.length} of ${batch.length} are gone, ${remaining.length} remain${remaining.length ? `: ${remaining.map((x) => x.slice(0, 8)).join(", ")}` : ""}.`);
   }
-  return { deleted, failed, skipped };
+  out(`Deleted ${deleted} agy conversation(s). Skipped ${skipped}. Failed ${failed}.`);
+  return failed ? 1 : 0;
 }
 
-function confirmDeletion(exe, token) {
-  const queriedAt = Date.now();
-  const agyList = listAgyConversations(exe);
-  if (!agyList.ok) {
-    throw new UserError(`${describeListProblem(agyList)}\nWithout it the plugin cannot check the conversations' activity before deleting them, so nothing was deleted. The confirmation token is still valid; try again later.`);
-  }
-  let pending;
-  try { pending = ledger.takePending(token); } catch (e) { throw new UserError(e.message); }
-  const active = activeConversationIds();
-  const currentEntries = pending.items.map((it) => ledger.get(it.id)).filter(Boolean);
-  const annotatedById = new Map(ledger.annotate(currentEntries, agyList, { queriedAt }).map((c) => [c.id, c]));
-  const toDelete = [];
-  const reactivated = [];
-  const unverifiable = [];
-  for (const it of pending.items) {
-    const cur = annotatedById.get(it.id);
-    if (!cur || cur.missing || active.has(it.id)) continue;
-    const newerTime = it.lastActiveAt != null && cur.lastActiveAt > it.lastActiveAt;
-    const changedSize = it.size != null && cur.size != null && cur.size !== it.size;
-    if (newerTime || changedSize) {
-      reactivated.push(it.id);
-      continue;
-    }
-    // The preview saw agy's activity time for it, but agy's list no longer shows it readably.
-    if (it.activityKnown && !cur.activityKnown) {
-      unverifiable.push(it.id);
-      continue;
-    }
-    toDelete.push({ id: it.id, lastActiveAt: cur.lastActiveAt });
-  }
-  if (reactivated.length) {
-    out(`Skipped ${reactivated.length} conversation(s) that had new activity after the preview: ${reactivated.map((x) => x.slice(0, 8)).join(", ")}`);
-  }
-  if (unverifiable.length) {
-    out(`Skipped ${unverifiable.length} conversation(s) whose activity agy's list no longer shows in a readable form: ${unverifiable.map((x) => x.slice(0, 8)).join(", ")}`);
-  }
-  if (!toDelete.length) { out("Nothing left to delete: those conversations are gone, released, in use, or had new activity."); return 0; }
-  const { deleted, failed, skipped } = deleteConversations(exe, toDelete);
-  if (skipped.length) out(`Skipped ${skipped.length} conversation(s) that changed concurrently before deletion.`);
-  out(failed.length ? `Deleted ${deleted} of ${deleted + failed.length}; the rest failed (see above).` : `Deleted ${deleted} agy conversation(s).`);
-  return failed.length ? 1 : 0;
+function shortIds(ids) {
+  return ids.map((id) => id.slice(0, 8)).join(", ");
 }
 
-function previewDeletion(candidates, confirmCommand) {
+function showCandidates(selection, active, dropped) {
+  if (dropped.length) out(`No longer in agy's history (dropped from the conversation ledger): ${shortIds(dropped)}`);
+  const busy = selection.filter((c) => active.has(c.id));
+  if (busy.length) out(`Not listed, a job is running: ${shortIds(busy.map((c) => c.id))}`);
+  const candidates = selection.filter((c) => !active.has(c.id));
   if (!candidates.length) { out("No conversations to delete."); return 0; }
-  const token = ledger.savePending(candidates.map((c) => ({ id: c.id, lastActiveAt: c.lastActiveAt, size: c.size, activityKnown: c.activityKnown })), confirmCommand);
-  out(`These ${candidates.length} agy conversation(s) would be deleted permanently from agy's history:`);
-  const active = new Set();
-  for (const c of candidates) out(describeConversation(c, active));
-  if (candidates.some((c) => c.continuedOutside)) out("\nConversations marked \"continued outside the plugin\" were used directly in agy after the plugin's last run; release them instead if you still need them.");
-  out(`\nTo delete exactly these, confirm with: ${confirmCommand} --confirm ${token}   (valid for 30 minutes)`);
+  out("Deletion candidates (deletion from agy's history is permanent):");
+  for (const c of candidates) out(describeConversation(c, active, true));
+  out(`Total candidates: ${candidates.length}.`);
   return 0;
 }
 
@@ -723,36 +725,51 @@ function scopedEntries(flags, cwd) {
   return { entries: ledger.list({ claudeSession: session }), scope: `Claude session ${session}` };
 }
 
-function cmdConversations(cwd, flags, positionals, { previewOnly = false } = {}) {
+function cmdConversations(cwd, flags, positionals) {
   const [action = "list", ...ids] = positionals;
-  if (!["list", "show", "clean", "release"].includes(action)) throw new UserError(`Unknown action "${action}". Use list, show, clean or release.`);
-  if (previewOnly && flags.confirm) throw new ArgError("--confirm is not allowed in preview mode.");
-  if (action === "clean" && flags.confirm) return confirmDeletion(requireAgy(), flags.confirm);
-  if (flags.confirm) throw new UserError("--confirm only applies to clean.");
+  if (!["list", "show", "clean", "release", "delete"].includes(action)) throw new ArgError(`Unknown action "${action}". Use list, show, clean or release.`);
+  const scopes = ["session", "workspace", "all"].filter((scope) => flags[scope]);
+  if (scopes.length > 1) throw new ArgError("Choose one scope: --session <id>, --workspace or --all.");
+  if (action === "list" && ids.length) throw new ArgError("list takes scope options only.");
+  if (action === "show" && (ids.length !== 1 || scopes.length)) throw new ArgError("show takes exactly one conversation id and no scope options.");
+  if (["release", "delete"].includes(action) && (!ids.length || scopes.length)) {
+    throw new ArgError(`${action} needs one or more conversation ids and no scope options.`);
+  }
+  if (action === "clean" && Boolean(ids.length) === Boolean(scopes.length)) {
+    throw new ArgError("clean needs conversation ids or one scope: --session <id>, --workspace or --all.");
+  }
+  if (action === "delete") {
+    if (!ids.every((id) => UUID_RE.test(id))) throw new ArgError("delete requires full conversation UUIDs.");
+    return deleteConversations(requireAgy(), [...new Set(ids.map((id) => id.toLowerCase()))]);
+  }
+  let resolved = [];
+  if (ids.length) {
+    const r = ledger.resolveIds(ids);
+    if (action === "clean" && r.errors.length && r.ids.length) {
+      r.errors.push(`Not listed because other conversation ids could not be resolved: ${r.ids.join(", ")}`);
+    }
+    if (r.errors.length) throw new UserError(r.errors.join("\n"));
+    resolved = r.ids;
+  }
+  if (action === "release") {
+    ledger.remove(resolved);
+    out(`Released ${resolved.length} conversation(s). Continue one in a terminal with:`);
+    for (const id of resolved) out(`  agy --conversation ${id}`);
+    return 0;
+  }
   const exe = findAgy();
   const queriedAt = Date.now();
   const agyList = exe ? listAgyConversations(exe) : { ok: false, reason: "failed", detail: "agy was not found" };
   const problem = describeListProblem(agyList);
   const active = activeConversationIds();
-
-  if (action === "release") {
-    if (!ids.length) throw new UserError("Name the conversations to release.");
-    const r = ledger.resolveIds(ids);
-    if (r.errors.length) throw new UserError(r.errors.join("\n"));
-    ledger.remove(r.ids);
-    out(`Released ${r.ids.length} conversation(s); the plugin no longer tracks or cleans them. Continue one in a terminal with:`);
-    for (const id of r.ids) out(`  agy --conversation ${id}`);
-    return 0;
-  }
   if (action === "show") {
-    if (ids.length !== 1) throw new UserError("show takes one conversation id.");
-    const r = ledger.resolveIds(ids);
-    if (r.errors.length) throw new UserError(r.errors.join("\n"));
-    const [c] = ledger.annotate([ledger.get(r.ids[0])], agyList, { queriedAt });
+    const entry = ledger.get(resolved[0]);
+    if (!entry) throw new UserError(`No tracked conversation has id ${resolved[0]}.`);
+    const [c] = ledger.annotate([entry], agyList, { queriedAt });
     if (problem) out(`Note: ${problem}\nThe times below are the plugin's own.\n`);
     out(`conversation ${c.id}${c.missing ? "  (no longer in agy's history)" : ""}`);
     out(`kind ${c.kind} · workspace ${c.workspace} · Claude session ${c.claudeSession || "unknown"}`);
-    out(`created ${fmtTime(Date.parse(c.createdAt))} · last plugin use ${fmtTime(Date.parse(c.lastUsedAt))} · last active ${fmtTime(c.lastActiveAt)} · size ${c.size || "?"}`);
+    out(`created ${fmtTime(Date.parse(c.createdAt))} · last plugin use ${fmtTime(Date.parse(c.lastUsedAt))} · last active ${fmtTime(c.lastActiveAt)}${c.activeSource === "plugin" ? " (plugin)" : ""} · size ${c.size || "?"}`);
     if (c.continuedOutside) out("continued outside the plugin after its last run");
     out(`request: ${c.preview || "(none)"}`);
     const jobs = listAllJobs().filter((j) => j.conversationId === c.id).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
@@ -761,34 +778,35 @@ function cmdConversations(cwd, flags, positionals, { previewOnly = false } = {})
     return 0;
   }
 
-  if (action === "clean" && !agyList.ok) {
-    throw new UserError(`${problem}\nWithout it the plugin cannot check these conversations in agy, so nothing was selected.`);
-  }
-  let entries;
-  let scope;
-  if (action === "clean" && ids.length) {
-    const r = ledger.resolveIds(ids);
-    if (r.errors.length) throw new UserError(r.errors.join("\n"));
-    entries = r.ids.map((id) => ledger.get(id));
-    scope = "the given conversations";
-  } else {
-    if (action === "clean" && !flags.all && !flags.workspace && !flags.session) throw new UserError("Name the conversations to clean, or choose a scope with --session <id>, --workspace or --all.");
-    ({ entries, scope } = scopedEntries(flags, cwd));
-  }
+  const { entries, scope } = resolved.length
+    ? { entries: resolved.map((id) => ledger.get(id)).filter(Boolean) }
+    : scopedEntries(flags, cwd);
   const annotated = ledger.annotate(entries, agyList, { queriedAt });
-  const dropped = agyList.ok ? ledger.reconcileMissing(annotated, { queriedAt }) : 0;
-  const present = annotated.filter((c) => !c.missing);
+  const dropped = ledger.reconcileMissing(annotated.filter((c) => !active.has(c.id)), { queriedAt });
   if (action === "clean") {
-    const busy = present.filter((c) => active.has(c.id));
-    if (busy.length) out(`Skipping ${busy.length} conversation(s) with a running job.`);
-    return previewDeletion(present.filter((c) => !active.has(c.id)), "/agy:conversations clean");
+    if (problem) out(`Note: ${problem}\nThe candidates below come from the conversation ledger.`);
+    if (resolved.length) {
+      const readIds = new Set(entries.map((c) => c.id));
+      const released = resolved.filter((id) => !readIds.has(id));
+      if (released.length) out(`Not listed, no longer in the conversation ledger: ${shortIds(released)}`);
+      if (agyList.ok) {
+        const removed = new Set(dropped);
+        const absent = annotated.filter((c) => !agyList.map.has(c.id) && !active.has(c.id) && !removed.has(c.id));
+        if (absent.length) out(`Not listed, created or used while agy's list was being read: ${shortIds(absent.map((c) => c.id))}`);
+      }
+    }
+    const selection = agyList.ok
+      ? annotated.filter((c) => agyList.map.has(c.id) || (resolved.length && active.has(c.id)))
+      : annotated;
+    return showCandidates(selection, active, dropped);
   }
+  const present = annotated.filter((c) => !c.missing || active.has(c.id));
   out(`agy conversations tracked by the plugin (${scope}):`);
   const shown = new Set(present.map((c) => c.id));
   const unread = agyList.ok ? agyList.unreadRows.filter((l) => shown.has(l.slice(0, 36).toLowerCase())) : [];
   if (problem) out(`Note: ${problem}\nThe times below are the plugin's own, and no entry is dropped.`);
   else if (unread.length) out(`Note: ${unread.length} row(s) of agy's list could not be read, so those conversations show the plugin's own times. agy printed:\n${unread.map((l) => `    ${l}`).join("\n")}`);
-  if (dropped) out(`(${dropped} conversation(s) no longer in agy's history were dropped from the list)`);
+  if (dropped.length) out(`(${dropped.length} conversation(s) no longer in agy's history were dropped from the list)`);
   if (!present.length) { out("  none"); return 0; }
   const bySession = new Map();
   for (const c of present) {
@@ -800,27 +818,25 @@ function cmdConversations(cwd, flags, positionals, { previewOnly = false } = {})
     out(k ? `\nClaude Code session ${k}:` : "\nNo Claude Code session recorded:");
     for (const c of list) out(describeConversation(c, active));
   }
-  out("\nActions: show <id> · clean <id…> · release <id…> (ids may be shortened to 6+ characters).");
+  out("\nActions: show <id> · clean <id…> · release <id…> (full UUID or unique 6 to 8 digit hexadecimal short id).");
   return 0;
 }
 
-function cmdCleanup(cwd, flags, { previewOnly = false } = {}) {
+function cmdCleanup(flags) {
+  if (flags.all && flags["older-than"]) throw new ArgError("Choose --all or --older-than.");
   const exe = requireAgy();
-  if (previewOnly && flags.confirm) throw new ArgError("--confirm is not allowed in preview mode.");
-  if (flags.confirm) return confirmDeletion(exe, flags.confirm);
   const maxAge = flags.all ? 0 : parseDuration(flags["older-than"] || "7d");
   if (maxAge === null) throw new UserError(`Cannot parse --older-than "${flags["older-than"]}" (use e.g. 7d, 12h, 2w).`);
   const queriedAt = Date.now();
   const agyList = listAgyConversations(exe);
   if (!agyList.ok) throw new UserError(`${describeListProblem(agyList)}\nWithout it the plugin cannot judge which conversations are inactive, so nothing was selected.`);
   const annotated = ledger.annotate(ledger.list(), agyList, { queriedAt });
-  const dropped = ledger.reconcileMissing(annotated, { queriedAt });
-  if (dropped) out(`(${dropped} tracked conversation(s) were already gone from agy's history and were dropped from the list)`);
   const active = activeConversationIds();
+  const dropped = ledger.reconcileMissing(annotated.filter((c) => !active.has(c.id)), { queriedAt });
   const now = Date.now();
-  const present = annotated.filter((c) => !c.missing && !active.has(c.id));
+  const present = annotated.filter((c) => agyList.map.has(c.id));
   // Inactivity is judged only from agy's own modification time; --all selects regardless of age.
-  const unknown = flags.all ? [] : present.filter((c) => !c.activityKnown && agyList.map.has(c.id));
+  const unknown = flags.all ? [] : present.filter((c) => !c.activityKnown);
   const candidates = flags.all ? present : present.filter((c) => c.activityKnown && now - c.lastActiveAt >= maxAge);
   out(flags.all ? "Selection: every conversation tracked by the plugin (no running job)." : `Selection: tracked conversations with no activity for ${flags["older-than"] || "7d"} (no running job).`);
   if (unknown.length) {
@@ -828,21 +844,20 @@ function cmdCleanup(cwd, flags, { previewOnly = false } = {}) {
     const rows = agyList.unreadRows.filter((l) => ids.has(l.slice(0, 36).toLowerCase()));
     out(`Not selected: ${unknown.length} conversation(s) whose row in agy's list could not be read, so their activity is unknown. agy printed:\n${rows.map((l) => `    ${l}`).join("\n")}`);
   }
-  return previewDeletion(candidates, "/agy:cleanup");
+  return showCandidates(candidates, active, dropped);
 }
 
 // ---------- models ----------
 
 /** What a run without --model / --effort uses: "model … · effort …" and where it comes from. */
-function describeDefaultRun(models = []) {
+function describeDefaultRun(models = readModelCache()?.models || []) {
   const cfg = readConfig();
-  let r = { model: null, effort: cfg.defaultEffort || null };
-  if (cfg.defaultModel) {
-    try { r = resolveModel(cfg.defaultModel, models, cfg.defaultEffort || null); } catch { r = { model: cfg.defaultModel, effort: cfg.defaultEffort || null }; }
+  let r;
+  try { r = resolveModel(cfg.defaultModel || null, models, cfg.defaultEffort || null); } catch (e) {
+    return `invalid plugin default. ${e.message} Set it again with /agy:model <slug>.`;
   }
-  const label = modelEffortLabel({ model: r.model, effort: r.effort, agyModel: r.model ? null : currentAgyModel() });
-  if (cfg.defaultModel) return `${label} (set with /agy:model)`;
-  return `${label} (agy's current model is the one selected in agy's own CLI${cfg.defaultEffort ? "; the effort is set with /agy:model" : ""})`;
+  return modelEffortLabel({ model: r.model, effort: r.effort, agyModel: r.model ? null : currentAgyModel(), models,
+    modelSource: cfg.defaultModel ? "plugin" : "agy", effortSource: "plugin" });
 }
 
 /** Why `agy models` gave no list: a failed command (often a missing sign-in) or output the plugin does not recognize. */
@@ -866,7 +881,8 @@ function cmdModels(flags) {
     const a = aliasesFor(m.slug, models);
     out(`  ${m.slug.padEnd(w)}  ${m.label}${a.length ? `   alias: ${a.join(", ")}` : ""}`);
   }
-  out("\nPass --model <slug | label | alias> and --effort <low|medium|high|xhigh|max> to any run command.");
+  out("\nThe first column is the slug; the second is agy's display name, shown for reference.");
+  out("Pass --model <slug | alias> and --effort <low|medium|high|xhigh|max> to any run command.");
   out("Aliases follow the newest family on this account. A slug that ends in a tier (…-high) already fixes the effort.");
   if (list.stale) out(`\n${modelListProblem(list)}`);
   return 0;
@@ -876,32 +892,45 @@ function cmdModel(flags, positionals) {
   const cfg = readConfig();
   const value = positionals.join(" ").trim();
   if (!value && !flags.effort) {
-    const exe = findAgy();
-    out(`Runs without --model use: ${describeDefaultRun(exe ? listModels(exe).models : [])}`);
-    out("Set a default with /agy:model <slug | label | alias> [--effort <level>]; go back to agy's current model with /agy:model default.");
+    const exe = needsModelList(cfg.defaultModel, cfg.defaultEffort) ? findAgy() : null;
+    out(`Runs without --model use: ${describeDefaultRun(exe ? listModels(exe).models : undefined)}`);
+    out("Set a default with /agy:model <slug | alias> [--effort <level>]. Use /agy:model default to reset the model and effort.");
     return 0;
   }
-  if (value === "default" || value === "reset") {
+  if (positionals.some((item) => item === "default" || item === "reset")) {
+    if (positionals.length !== 1 || flags.effort) {
+      throw new ArgError("default resets both model and effort. Set effort separately with /agy:model --effort <e>.");
+    }
     delete cfg.defaultModel;
     delete cfg.defaultEffort;
     writeConfig(cfg);
-    out("Default reset: runs without --model use agy's current model (the one selected in agy's own CLI).");
+    out(`Default reset. Runs without --model use: ${describeDefaultRun()}.`);
     return 0;
   }
   const next = { ...cfg };
   if (value) next.defaultModel = value;
   if (flags.effort) next.defaultEffort = String(flags.effort).toLowerCase();
-  const exe = requireAgy();
-  const { models } = listModels(exe);
+  const input = next.defaultModel || null;
+  const models = input && modelSlug(input) ? listModels(requireAgy()).models : readModelCache()?.models || [];
   let resolved;
-  try { resolved = resolveModel(next.defaultModel || null, models, next.defaultEffort || null); } catch (e) { throw new UserError(e.message); }
+  try { resolved = resolveModel(input, models, next.defaultEffort || null); } catch (e) {
+    throw new UserError(e.message + (!value && input && !modelSlug(input) ? " Set the plugin default again with /agy:model <slug>." : ""));
+  }
   writeConfig(next);
-  out(`Default set. Runs without --model now use: ${modelEffortLabel({ model: resolved.model, effort: resolved.effort, agyModel: resolved.model ? null : currentAgyModel() })}.`);
-  if (resolved.source === "passthrough" && models.length) out(`Note: "${value}" is not in this account's model list; agy will reject it until it is available. See /agy:models.`);
+  const label = modelEffortLabel({ model: resolved.model, effort: resolved.effort, agyModel: resolved.model ? null : currentAgyModel(), models,
+    modelSource: input ? "plugin" : "agy", effortSource: "plugin" });
+  out(`Default set. Runs without --model use: ${label}.`);
+  if (resolved.source === "passthrough" && models.length) out(`Note: "${resolved.model}" is not in this account's model list. agy validates it at run time. See /agy:models.`);
   return 0;
 }
 
 // ---------- maintenance ----------
+
+function describeVersion(result) {
+  if (result.state === "ok") return result.version;
+  if (result.state === "failed") return `FAILED (${result.error})`;
+  return `NOT RECOGNIZED. agy printed:\n${quoteOutput(result.raw)}`;
+}
 
 const PROBE_TOKEN = "AGY_SANDBOX_OK";
 
@@ -930,8 +959,8 @@ async function cmdSetup(cwd, flags) {
   out(`agy: ${exe || "NOT FOUND (run /agy:install, or set AGY_BIN)"}`);
   if (!exe) return 1;
   const version = agyVersion(exe);
-  const old = version && compareSemver(version, MIN_AGY_VERSION) < 0;
-  out(`agy version: ${version || "unknown"}${old ? ` (older than ${MIN_AGY_VERSION}; run /agy:update)` : ""}`);
+  const outdated = version.state === "ok" && compareSemver(version.version, MIN_AGY_VERSION) < 0;
+  out(`agy version: ${describeVersion(version)}${outdated ? ` (older than ${MIN_AGY_VERSION}; run /agy:update)` : ""}`);
   // The sign-in is checked through `agy models`, which needs it; the line reports what was read.
   const list = listModels(exe, { force: true });
   const listed = list.state === "ok";
@@ -951,10 +980,10 @@ async function cmdSetup(cwd, flags) {
   const session = claudeSessionInfo();
   out(session.id
     ? `Claude Code session: ${session.id} (from ${session.source}; runs and conversations are filed under it)`
-    : "Claude Code session: not detected. Claude Code provides it to the commands it runs (CLAUDE_CODE_SESSION_ID); with an older Claude Code the plugin's hook provides it once a new session starts. Until then runs are not filed under a session, and --resume without an id uses the newest conversation in the workspace.");
+    : "Claude Code session: not detected. Claude Code provides it to the commands it runs (CLAUDE_CODE_SESSION_ID); the plugin's SessionStart hook also exports it (AGY_CC_CLAUDE_SESSION_ID). Until then runs are not filed under a session, and --resume without an id uses the newest conversation in the workspace.");
   out(`data directory: ${dataDir()} (job records, prompts and outputs are kept here)`);
   out(`workspace: ${root}`);
-  return listed && !old ? 0 : 1;
+  return listed && version.state === "ok" && !outdated ? 0 : 1;
 }
 
 function cmdInstall(flags) {
@@ -996,44 +1025,53 @@ function cmdInstall(flags) {
 function cmdUpdate() {
   const exe = requireAgy();
   const before = agyVersion(exe);
-  out(`Updating agy (current ${before || "unknown"})…`);
+  out(`Updating agy. Current version: ${describeVersion(before)}`);
   const r = agySync(exe, ["update"], { stdio: "inherit", timeout: 300000 });
   const after = agyVersion(exe);
   clearModelCache();
-  if (r.status !== 0) {
-    out(`agy update failed (${r.error ? r.error.message : `exit ${r.status}`}). Version is ${after || "unknown"}. Try \`agy update\` in a terminal.`);
+  if (r.error || r.status !== 0) {
+    out(`agy update failed (${describeFailure(r, 300000)}). Try \`agy update\` in a terminal.`);
+    out(`agy version after update: ${describeVersion(after)}`);
     return 1;
   }
-  out(`agy version: ${before || "?"} → ${after || "?"}. The model list will be re-read on next use.`);
-  if (after && before && after !== before) {
-    const log = agySync(exe, ["changelog"], { encoding: "utf8", timeout: 30000 }).stdout || "";
-    const head = log.trim().split(/\r?\n/).slice(0, 40).join("\n");
-    if (head) out(`\nRecent changes:\n${head}`);
+  out(`agy version after update: ${describeVersion(after)}`);
+  out("The model list will be re-read on next use.");
+  if (after.version && before.version && after.version !== before.version) {
+    const log = agySync(exe, ["changelog"], { encoding: "utf8", timeout: 30000 });
+    if (!log.error && log.status === 0) {
+      const head = (log.stdout || "").trim().split(/\r?\n/).slice(0, 40).join("\n");
+      if (head) out(`\nRecent changes:\n${head}`);
+    }
   }
   return 0;
 }
 
 function cmdNewInput() {
-  out(join(tmpdir(), `agy-input-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}.txt`));
+  const dir = mkdtempSync(join(tmpdir(), INPUT_DIR_PREFIX));
+  out(join(dir, "input.txt"));
   return 0;
 }
 
 function cmdHelp() {
   out([
     "agy companion usage: node agy-companion.mjs <command> --input <file>",
-    "The input file holds the user's arguments: for run commands, leading options then the request text.",
+    "Run input: options followed by --prompt <text>. Put --prompt last; all text after it is the literal request.",
+    "In Claude Code, text after the options without --prompt instructs Claude to write the request.",
     "",
     "Run commands: ask | plan | research | rescue   (--read | --write | --auto)",
     "              review | adversarial-review      (read only; --base <ref>)",
     "              transfer                         (read only; --source <session .jsonl>)",
-    "  options:  --model <slug|label|alias>  --effort <low|medium|high|xhigh|max>  --timeout <seconds>",
-    "            --resume [conversation-id|job-id] (not for transfer)  --detach",
-    "            --allow-sensitive (read level)  --protect-sensitive (write/auto)",
+    "  options:  --model <slug|alias>  --effort <low|medium|high|xhigh|max>  --timeout <seconds>",
+    "            --resume [conversation-id] (not for transfer)  --detach  --allow-unprotected-git (write level)",
+    "            --prompt <text> (last option)",
     "",
-    "Jobs:          status [id] [--wait] [--lines N] | result [id] | cancel <id> | cancel --all",
-    "Conversations: conversations [list|show <id>|clean <id…>|release <id…>] [--session <id>|--workspace|--all]",
-    "               conversations clean --confirm <token> | cleanup [--older-than 7d|--all] | cleanup --confirm <token>",
-    "Models:        models [--refresh] | model [value|default] [--effort <level>]",
+    "Jobs:          status [--lines N] | status <job-id> [--wait] | result [job-id] | cancel <job-id> | cancel --all",
+    "Conversations: conversations [list] [--session <id>|--workspace|--all] | conversations show <id>",
+    "               conversations release <id…> | conversations clean <id…|--session <id>|--workspace|--all>",
+    "               cleanup [--older-than 7d|--all]",
+    "  Use a full UUID or a unique 6 to 8 digit hexadecimal short id for a managed conversation.",
+    "  clean and cleanup list candidates. After user confirmation: conversations delete <full-UUID…> (internal).",
+    "Models:        models [--refresh] | model [slug|alias] [--effort <level>] | model default",
     "Maintenance:   setup [--probe] | install [--yes] | update | new-input",
   ].join("\n"));
   return 0;
@@ -1054,8 +1092,8 @@ async function main() {
     case "status": return cmdStatus(cwd, flags, positionals);
     case "result": return cmdResult(cwd, positionals);
     case "cancel": return cmdCancel(cwd, flags, positionals);
-    case "conversations": return cmdConversations(cwd, flags, positionals, { previewOnly: Boolean(transport.preview) });
-    case "cleanup": return cmdCleanup(cwd, flags, { previewOnly: Boolean(transport.preview) });
+    case "conversations": return cmdConversations(cwd, flags, positionals);
+    case "cleanup": return cmdCleanup(flags);
     case "models": return cmdModels(flags);
     case "model": return cmdModel(flags, positionals);
     case "setup": return cmdSetup(cwd, flags);

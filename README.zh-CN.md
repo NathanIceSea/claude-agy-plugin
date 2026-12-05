@@ -1,4 +1,4 @@
-# agy-cc：在 Claude Code 中使用 Google Antigravity
+# agy-cc: 在 Claude Code 中使用 Google Antigravity
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
@@ -12,7 +12,7 @@
 
 每个任务都在一个**权限级别**（下文简称级别）下运行，只读级、写入级或自动级，它决定 agy 能不能改文件、能不能运行会改动东西的命令。插件把级别落实为一份只对这个任务生效的 agy 权限配置，不会写回你的 agy 设置；同时在提示词开头用一段**会话权限说明**把同样的边界告诉 agy。
 
-agy 只在**工作区**里工作。工作区是当前目录所在的 Git 仓库的根目录；不在 Git 仓库里时，就是当前目录本身。
+**工作区**是 agy 运行的目录。在 Git 仓库里，工作区是当前目录所在仓库的根目录。在仓库之外，工作区就是当前目录。agy 可以在哪里改动由权限级别决定，见“权限级别”。
 
 agy 读到的一切都会发送给 Google，包括提示词、代码、diff，交接时还有 Claude Code 会话记录的副本。不能交给第三方的内容，不要让它处理。
 
@@ -49,15 +49,15 @@ agy 读到的一切都会发送给 Google，包括提示词、代码、diff，�
 
 `/agy:plan` 和 `/agy:transfer` 可以不写参数：Claude 会根据当前对话写一份简报交给 agy。独立方案的简报只陈述目标、约束和验收标准，不含 Claude 自己的方案，agy 的方案回来后 Claude 再把两份并排比较；交接简报说明工作现状，agy 读完简报和会话记录后复述它的理解，然后给你一条在终端里接着聊的命令。
 
-参数写在请求文字前面，例如 `/agy:rescue --auto 修好 calc.js 并提交`。
+选项写在最前面。其后的文字是给 Claude 的指令，Claude 会结合当前对话写出自足的提示词。要让 agy 收到指定的原文，把 `--prompt` 放在最后，例如 `/agy:ask --prompt 这个仓库里的缓存是在哪里失效的？`。`--prompt` 之后的全部文字都是提示词，保留换行。既没有提示词也没有指令时，提问、调研和委托会先问你要做什么，审查可以直接开始。
 
 任务开始时先输出一行**启动行**，告诉你这次的模型、思考强度和级别：
 
 ```text
-[agy] starting ask · model agy's current model (Gemini 4 Neon (XHigh)) · effort xhigh · level read
+[agy] starting ask · model gemini-4-neon-xhigh (agy's current model) · level read
 ```
 
-回答之后是以 `[agy]` 开头的**说明行**。第一行写明模型与思考强度、级别、对话和任务的标识；需要时还会列出被拦下的操作、任务期间改动过的文件（只读级出现改动会醒目标出），以及值得注意的情况，比如沙箱不可用、敏感文件扫描触及上限。
+回答之后是以 `[agy]` 开头的**说明行**。第一行写明模型、思考强度、权限级别、对话 ID 和任务 ID。其余说明行会报告被拦下的操作、工作区改动（含提交）以及沙箱不可用等情况。只读任务期间的改动会醒目标出。
 
 ## 命令一览
 
@@ -81,10 +81,10 @@ agy 读到的一切都会发送给 Google，包括提示词、代码、diff，�
 |---|---|
 | `--read` `--write` `--auto` | 换一个权限级别，见“权限级别”。审查和交接只接受只读级。 |
 | `--model <模型>` `--effort <强度>` | 指定模型和思考强度，见“模型”。 |
-| `--resume [对话ID\|任务ID]` | 接着已有的 agy 对话继续问，见“接着问、交接与清理”。交接不支持。 |
+| `--resume [对话ID]` | 续接 agy 对话。可给完整 UUID 或唯一的 6 到 8 位十六进制短 ID。交接会新开对话。 |
 | `--detach` | 分离运行：任务脱离 Claude Code 的任务管理，见“托管运行与分离运行”。 |
 | `--timeout <秒>` | 任务时限，最少 20 秒。不加时，托管运行和分离运行的任务都不限时。 |
-| `--allow-sensitive` `--protect-sensitive` | 放开或启用敏感文件禁读，见“敏感文件”。 |
+| `--prompt <文字>` | 原样发送提示词。它是最后一个选项，后面的全部文字都会作为提示词。 |
 | `--base <ref>` | 审查时对比的基准分支或提交。 |
 | `--source <会话记录>` | 交接时指定用哪份 Claude Code 会话记录。 |
 | `--allow-unprotected-git` | 写入级无法保护 `.git` 时，确认仍要继续，见“权限级别”。 |
@@ -99,9 +99,7 @@ agy 读到的一切都会发送给 Google，包括提示词、代码、diff，�
 | 推送和对外发布 | 不能 | 不能 | 不能 |
 | 网页和浏览器 | 能 | 能 | 能 |
 | MCP 工具 | 不能 | 不能 | 能 |
-| 读磁盘上的敏感文件 | 默认不能 | 默认能 | 默认能 |
-
-按 agy 的文档，写入级和自动级在沙箱里运行的命令可以写工作区；agy CLI 目前在部分平台上没有做到，见“常见问题”。
+| 会话权限说明对敏感文件的要求 | 不打开、不打印、不引用 | 视为机密，只有任务需要时才查阅 | 同写入级 |
 
 **怎么选：**
 - **只读级**用于提问、出方案、调研、审查和交接开场。agy 能读代码、运行不改东西的命令、上网，但改不了任何东西；需要改动时，它会把具体改法写在回答里。
@@ -116,41 +114,34 @@ agy 读到的一切都会发送给 Google，包括提示词、代码、diff，�
 
 ## 敏感文件
 
-插件按文件名和目录名识别这些文件：
-- `.env` 和 `.env.*`，示例文件除外（`.env.example`、`.env.sample`、`.env.template`、`.env.dist`、`.env.defaults`）；
-- 证书和私钥：`*.pem`、`*.key`、`*.p12`、`*.pfx`；
-- SSH 私钥：`id_rsa*`、`id_ecdsa*`、`id_ed25519*`（公钥 `*.pub` 除外）；
-- 密钥目录 `secrets/`、`.secrets/`、`credentials/`、`.credentials/` 里的一切。
+插件按文件名和目录名识别敏感文件，所有平台均忽略大小写。
 
-**默认禁不禁读随级别不同：** 只读级用于咨询，用不到密钥的值，所以默认禁读，`--allow-sensitive` 放开；写入级和自动级要运行项目的测试和构建，这些工具常常要读 `.env`，禁读会让它们直接失败，所以默认可读，`--protect-sensitive` 启用禁读。
+- `.env` 和 `.env.*`，文件名例外为 `.env.example`、`.env.sample`、`.env.template`、`.env.dist` 和 `.env.defaults`。
+- 匹配 `*.pem`、`*.key`、`*.p12`、`*.pfx`、`id_rsa*`、`id_ecdsa*` 和 `id_ed25519*` 的证书及私钥，文件名例外为 `*.pub`。
+- `secrets/`、`.secrets/`、`credentials/` 和 `.credentials/` 内的文件，适用于目录里的任意文件名。
 
-要增删识别模式，编辑 `~/.agy-cc/config.json`：
-
-```json
-{ "sensitive": { "add": ["*.secret"], "remove": ["*.key"], "exclude": [".env.ci"] } }
-```
-
-禁读有两处管不到：已经 `git add` 或提交进 Git 的敏感文件，内容留在 Git 历史里，仍能用 Git 命令读出，只能靠会话权限说明要求 agy 不去读；自动级下 agy 可能把命令放到沙箱外运行，这样的命令不受禁读约束。另外，路径含通配符或换行等特殊字符的文件无法写成禁读规则，不在 Git 仓库里时过深的文件也可能扫描不到；扫描触及上限时，说明行会提示。
+插件生成的审查概览和 diff 会省略敏感文件，只报告数量。审查范围内全是敏感文件时，直接结束，不调用模型。会话权限说明要求只读级的 agy 不打开、不打印、不引用敏感文件，回答依赖其中某个文件时要说明。写入级和自动级要求 agy 仅在任务需要时查阅，测试和构建照常读取。这些要求依靠 agy 遵守会话权限说明。
 
 ## 模型
 
-不指定 `--model` 时，以 `/agy:model` 设定的默认值为准；没有设定时，agy 使用它当前的模型，也就是你在 agy 交互式命令行里选定的那个。agy 把这个选择记在自己的设置文件里，插件从中读出名字；从未选过时设置里没有记录，只能显示为 `agy's current model`。启动行和说明行都会写明这次实际用的模型与思考强度。
+不指定 `--model` 时，任务使用 `/agy:model` 设置的默认模型。未设置时，agy 使用它在交互式命令行中选定的当前模型。
 
-要换模型：
-- `/agy:models` 列出账号能用的模型；
-- `--model` 接受 slug（如 `gemini-4-hydrogen-high`）、label（如 `"Gemini 4 Hydrogen (High)"`）或家族别名（`hydrogen`、`neon`、`carbon`、`flash`、`pro`、`orchestrator`、`sonnet`、`opus`、`gpt-oss`），别名取你账号上最新的那个家族；
-- 以档位结尾的 slug 已经定了思考强度，同时给了 `--effort` 时，插件会换成对应档位；
-- `/agy:model <模型> [--effort <强度>]` 设定默认值，`/agy:model default` 恢复为 agy 当前模型。
+启动行、说明行和模型命令用同一种方式写模型：写它的 slug；命令里没有指定模型时，标注 `(plugin default)` 或 `(agy's current model)`。运行前，这是传给 agy 的 slug；若用 agy 的当前模型，则在缓存的模型列表里查找 agy 设置记录的名称。运行后，写 agy 报告的模型；列表映射不了 agy 的报告时，保留传给 agy 的 slug。列表里查不到的名称照原样显示。思考强度只写一次：以档位结尾的名称已经包含强度，否则另写实际使用的强度，由 agy 自己决定时写 `effort default`。这个档位与你要求的强度不同时，会有一条说明行同时写出两者。
+
+- `/agy:models` 列出账号能用的模型 slug、agy 对每个模型的显示名称以及别名。显示名称仅供对照，传参请用 slug。
+- `--model` 接受 `gemini-4-hydrogen-high` 这样的 slug，以及 `hydrogen`、`neon`、`carbon`、`argon`、`flash`、`pro`、`orchestrator`、`sonnet`、`opus`、`haiku` 和 `gpt-oss` 等家族别名。别名选择账号上最新的匹配家族。
+- 带档位的 slug 指定思考强度。同时给出 `--effort` 时，插件会选择可用的对应档位。
+- `/agy:model <slug或别名> [--effort <强度>]` 设置插件默认值。`/agy:model default` 同时重置模型和思考强度。`/agy:model --effort <强度>` 只改思考强度。
 
 ## 接着问、交接与清理
 
 这里涉及三样东西：**Claude Code 会话**是你和 Claude 的一次会话；**任务**是让 agy 干活的命令（如 `/agy:ask`、`/agy:rescue`）跑一次；**agy 对话**是 agy 自己保存的对话历史，每条通常有几百 KB，插件只在你确认清理时才删除。一个 Claude Code 会话可以发起多个任务，每个任务是某条 agy 对话里的一轮问答：默认每个任务新开一条 agy 对话，加 `--resume` 时接在已有的 agy 对话后面。Claude Code 会告诉插件当前是哪个 Claude Code 会话（较旧的 Claude Code 版本由插件的会话启动钩子提供），插件用它给任务和 agy 对话标注归属。
 
-**接着问：** `--resume` 不带参数时，接着当前 Claude Code 会话里最近一个任务的 agy 对话；当前会话还没有可接的对话时会报错，这时用 `/agy:conversations --workspace` 查到其他会话的对话，再用 `--resume <对话ID>` 指定。插件没能识别 Claude Code 会话时，取这个工作区最近的一条。也可以直接给对话 UUID 或任务 ID。每一轮都会重新发送会话权限说明，续接时的权限以这一次命令的级别为准。
+**接着问：** 不带值的 `--resume` 续接当前 Claude Code 会话最近一条可续接的 agy 对话。当前会话没有可续接的对话时，用 `/agy:conversations --workspace` 查找，再传 `--resume <对话ID>`。会话未知时，不带值的 `--resume` 使用工作区内最近一条可续接的对话。短 ID 必须是 6 到 8 位十六进制字符，并在整个对话台账中唯一。外部对话须用完整 UUID。Claude 根据本轮指令写追问，会话权限说明按本次任务的权限级别重新发送。
 
 **交接：** `/agy:transfer` 新开一条 agy 对话，给出一条 `agy --conversation …` 命令，由你在终端里接着聊。agy 读取 Claude 写的交接说明，以及本会话会话记录的副本，即 Claude Code 报告给插件会话启动钩子的那一份（或用 `--source` 指定的文件）；没有会话记录时，只凭交接说明交接，并在结果里注明。会话权限说明只管第一轮；之后的对话按你自己的 agy 设置运行，插件不记录也不清理这条 agy 对话。
 
-**管理与清理：** 对话台账只记录插件新开的 agy 对话，不含交接对话和用 UUID 续接的外部对话。`/agy:conversations` 默认列出当前 Claude Code 会话的 agy 对话（`--session <id>`、`--workspace`、`--all` 扩大范围），可以用 `show <id>` 看详情、`release <id>` 释放（对话留在 agy 里，插件不再管理）、`clean …` 删除。`/agy:cleanup` 按 agy 记录的最后交流时间，删除超过 7 天没有交流的 agy 对话（用 `--older-than` 或 `--all` 调整）。删除前都会先预览，凭一次性确认码执行。插件要读取 agy 的对话列表，而这个列表是 agy 给人看的文字；读不到或格式认不出时，插件会原样显示 agy 的输出，不删除对话，也不改动自己的记录；读不出最后交流时间的对话，不会按时间被选中清理。
+**管理与清理：** 对话台账记录插件创建并管理的对话。交接对话和外部对话由你自己管理。`/agy:conversations` 默认列出当前 Claude Code 会话的对话，可用 `--session <id>`、`--workspace` 或 `--all` 指定范围。`show <id>` 查看详情，`release <id>` 将对话保留在 agy 并交由你管理。`clean <id…>` 或带范围的 `clean` 列出候选。这些操作接受完整 UUID 或唯一的 6 到 8 位十六进制短 ID。`/agy:cleanup` 默认列出按 agy 的记录已闲置七天的对话，可用 `--older-than` 或 `--all` 调整。按年龄选择需要读到 agy 的活动时间，清理需要能识别 agy 的对话列表。Claude 展示候选并询问要永久删除哪些。删除时插件会跳过有任务在跑的对话和插件管理范围之外的对话。
 
 **托管运行与分离运行：** 默认是托管运行，即 Claude 把任务作为 Claude Code 的后台任务运行：agy 工作时 Claude 可以继续做别的事，任务结束时 Claude Code 会通知；停止这个后台任务，agy 也随之停止。不加 `--timeout` 时任务不限时，超时后保留已收到的部分回答。在无人值守的场景（`claude -p`、Agent SDK、CI、云端会话）里，Claude Code 默认只给后台任务 30 分钟、最多 2 小时，耗时长的工作要加 `--detach`。`--detach` 是分离运行：任务脱离 Claude Code 的任务管理，命令立即返回任务 ID；之后用 `/agy:status <id>`（加 `--wait` 等它结束）、`/agy:result <id>`、`/agy:cancel <id>`（`--all` 停止本工作区的全部任务）查看、取回或停止。
 
@@ -158,15 +149,14 @@ agy 读到的一切都会发送给 Google，包括提示词、代码、diff，�
 
 - 插件在 `~/.agy-cc/`（可用环境变量 `AGY_CC_HOME` 改位置）下保存任务目录 `jobs/` 和对话台账 `conversations.json`。任务目录里有每个任务生成的配置、完整提示词、进度日志、回答，以及交接时的会话记录副本；每个工作区保留最近 50 条已结束的任务记录。
 - `/agy:cleanup` 和 `/agy:conversations clean` 只删除 agy 里的对话，不删本地任务记录。
-- 会话启动钩子是静默的：它只把当前 Claude Code 会话的会话记录路径（供 `/agy:transfer` 使用）和会话 ID（Claude Code 没有提供时使用）写进环境变量，不往对话里写任何内容。
+- 会话启动钩子更新交接使用的 `AGY_CC_TRANSCRIPT` 和作为会话 ID 后备来源的 `AGY_CC_CLAUDE_SESSION_ID`。优先使用 Claude Code 提供的 `CLAUDE_CODE_SESSION_ID`。
 
 ## 常见问题
 
 - **没有回答，并提示 `blocked by policy`**：某个操作需要批准，但无头模式下没人能批准，agy 就结束了这一轮。剩余时间够的话，插件会自动续接一次；仍然失败时，说明行会写明被拦的是哪类操作。
 - **报 `sandbox configuration error`**：agy 遇到了一条它无法使用的权限规则。请连同任务 ID 一起反馈。
-- **只读任务里测试命令报 `EPERM` 或“访问被拒绝”**：被禁读的敏感文件在文件系统层面不可读，扫描整个目录的测试工具碰到它就会报错。可以接受的话加 `--allow-sensitive`，或者只运行具体的测试文件。
 - **命令访问上级目录时报 `EPERM`**：Windows 沙箱看不到用户目录下的某些文件夹（比如 `AppData`），把项目放到别处即可。
-- **Windows 上偶尔报 `empty conversation id`**：这是 agy 的已知问题，插件会在本次任务的时限内自动重试最多两次。
+- **Windows 上偶尔报 `empty conversation id`**：agy 的已知问题。任务会以 agy 的错误失败，重新运行命令即可。
 - **Windows 上任务开始时闪过一个黑色控制台窗口**：这是 agy 自己的后台更新程序造成的。距上次检查更新超过 15 分钟后第一次启动 agy 时，它会另起一个更新进程，在新的控制台窗口里运行 `agy --version`（[google-antigravity/antigravity-cli#1866](https://github.com/google-antigravity/antigravity-cli/issues/1866)）。插件启动的进程都隐藏了窗口，但够不着这一个；它不影响任务，最多每 15 分钟出现一次。
 
 ## 开发

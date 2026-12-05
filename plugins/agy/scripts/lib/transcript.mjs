@@ -20,7 +20,7 @@ export function claudeConfigDir() {
  */
 export function claudeSessionInfo() {
   if (process.env.CLAUDE_CODE_SESSION_ID) return { id: process.env.CLAUDE_CODE_SESSION_ID, source: "Claude Code" };
-  if (process.env.AGY_CC_CLAUDE_SESSION) return { id: process.env.AGY_CC_CLAUDE_SESSION, source: "the plugin's SessionStart hook" };
+  if (process.env.AGY_CC_CLAUDE_SESSION_ID) return { id: process.env.AGY_CC_CLAUDE_SESSION_ID, source: "the plugin's SessionStart hook" };
   return { id: null, source: null };
 }
 

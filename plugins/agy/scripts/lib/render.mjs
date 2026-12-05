@@ -52,10 +52,18 @@ export function renderFooter(r) {
   if (r.continued) lines.push("[agy] agy stopped after a blocked tool call; the plugin resumed the conversation once to get the final answer");
   if (r.changes === null) {
     lines.push("[agy] could not check the workspace for changes (not a git repository, or git failed)");
-  } else if (r.changes && r.changes.length) {
+  } else if (r.changes) {
     const warn = r.level === "read" ? " (UNEXPECTED for a read-only run)" : "";
-    const shown = r.changes.slice(0, 20).join(", ");
-    lines.push(`[agy] files changed during the run${warn}: ${shown}${r.changes.length > 20 ? ` (+${r.changes.length - 20} more)` : ""}`);
+    const { files, headMoved } = r.changes;
+    if (headMoved) {
+      const { from, to, newCommits } = headMoved;
+      const commits = newCommits == null ? "" : ` (${newCommits} new commit${newCommits === 1 ? "" : "s"})`;
+      lines.push(`[agy] HEAD moved during the run: ${from?.slice(0, 8) || "(unborn)"} → ${to?.slice(0, 8) || "(unborn)"}${commits}${warn}`);
+    }
+    if (files.length) {
+      const shown = files.slice(0, 20).join(", ");
+      lines.push(`[agy] files changed during the run${warn}: ${shown}${files.length > 20 ? ` (+${files.length - 20} more)` : ""}`);
+    }
   }
   for (const n of r.notes || []) lines.push(`[agy] ${n}`);
   return lines.join("\n");

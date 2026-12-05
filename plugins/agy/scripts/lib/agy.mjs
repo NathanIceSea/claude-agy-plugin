@@ -1,7 +1,8 @@
 // Running the agy CLI: locating the binary, the version check, `agy models`,
 // `agy conversations list`, and one headless run as a plain subprocess with stream-json
 // output, bounded by a deadline and stoppable by its owner.
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir, release } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
@@ -12,7 +13,7 @@ import { cacheIsFresh, parseModels, readModelCache, writeModelCache } from "./mo
 export const MIN_AGY_VERSION = "1.5.23";
 /** Prompts longer than this go through stdin (stream-json) instead of argv. */
 export const ARGV_PROMPT_LIMIT = 16000;
-/** A run is not started (or retried) with less time than this left before its deadline. */
+/** Minimum user-specified timeout and remaining budget for a soft-denial follow-up. */
 export const MIN_ATTEMPT_SEC = 20;
 const STDERR_KEEP = 64 * 1024;
 const TOOL_OUTPUT_KEEP = 2000;
@@ -68,11 +69,11 @@ export function agyVersion(exe, timeoutOrOpts = 20000) {
   const { timeoutMs = 20000, deadline = null } =
     typeof timeoutOrOpts === "number" ? { timeoutMs: timeoutOrOpts } : (timeoutOrOpts || {});
   const timeout = remainingTimeout(timeoutMs, deadline);
-  if (timeout !== null && timeout <= 0) return null;
+  if (timeout !== null && timeout <= 0) return { state: "failed", error: "timed out before querying agy version" };
   const r = agySync(exe, ["--version"], { encoding: "utf8", timeout });
-  if (r.error || r.status !== 0) return null;
+  if (r.error || r.status !== 0) return { state: "failed", error: describeFailure(r, timeout) };
   const m = /(\d+\.\d+\.\d+)/.exec(String(r.stdout || ""));
-  return m ? m[1] : null;
+  return m ? { state: "ok", version: m[1] } : { state: "unrecognized", raw: String(r.stdout || "") };
 }
 
 /**
@@ -81,7 +82,7 @@ export function agyVersion(exe, timeoutOrOpts = 20000) {
  */
 export function describeFailure(r, timeoutMs = null) {
   const why = r.error?.code === "ETIMEDOUT" ? `timed out${timeoutMs ? ` after ${Math.round(timeoutMs / 1000)} s` : ""}`
-    : r.error ? r.error.message : `exit ${r.status}`;
+    : r.error ? r.error.message : r.signal ? `killed by ${r.signal}` : `exit ${r.status}`;
   const tail = String(r.stderr || "").trim().split(/\r?\n/).slice(-3).join(" ").slice(0, 300);
   return tail ? `${why}: ${tail}` : why;
 }
@@ -160,7 +161,7 @@ export function listModels(exe, { force = false, timeoutMs = 60000, deadline = n
 
 const ROW_ID_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\s+(.*))?$/i;
 const ROW_FIELDS_RE = /^(\d+(?:\.\d+)?\s*[KMGT]?B)\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?::(\d{2}))?\s+(\S+)(?:\s+(.*))?$/i;
-const EMPTY_LIST_RE = /^no\b.*\bconversations?\b/i;
+const EMPTY_LIST_RE = /^No saved conversations found\.?$/i;
 
 /**
  * Read the output of a successful `agy conversations list` (a text table for people, with
@@ -169,7 +170,7 @@ const EMPTY_LIST_RE = /^no\b.*\bconversations?\b/i;
  *   - a row is a line that starts with a conversation id (a UUID); the size, modification
  *     time, status and title after it are read when they have the known layout, and a row
  *     whose fields cannot be read still proves that the conversation exists;
- *   - an empty list has no such line and a first line saying there are no conversations.
+ *   - an empty list starts with "No saved conversations found." and has no UUID row.
  * Returns { ok: true, map, unreadRows } (unreadRows: the raw lines of rows whose fields
  * could not be read), or { ok: false, reason: "unrecognized", raw } when neither clue fits.
  */
@@ -245,11 +246,6 @@ export function saveSandboxProbe(available, detail, exe = null) {
   writeState(state);
 }
 
-/** Errors seen intermittently on Windows that succeed on retry. */
-export function isTransientError(text) {
-  return /empty conversation id|initialized by another opener/i.test(String(text ?? ""));
-}
-
 /** argv for one run. */
 export function buildArgs({ prompt, settingsPath, model, effort, conversation, addDirs = [], timeoutSec, jsonSchemaPath }) {
   const viaStdin = prompt.length > ARGV_PROMPT_LIMIT;
@@ -296,50 +292,79 @@ export function createEventCollector() {
   };
 }
 
-function alive(pid) {
-  try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
+const EXIT_WAIT_MS = 2000;
+const TASKKILL_TIMEOUT_MS = 10000;
+
+async function waitUntil(check, ms) {
+  const until = Date.now() + ms;
+  while (!check()) {
+    const left = until - Date.now();
+    if (left <= 0) return false;
+    await delay(Math.min(left, 100));
+  }
+  return true;
 }
 
-function groupAlive(pid) {
-  return alive(-pid) || alive(pid);
+function groupSignal(pid, signal) {
+  try {
+    process.kill(-pid, signal);
+    return "sent";
+  } catch (e) {
+    return e.code === "ESRCH" ? "gone" : "failed";
+  }
 }
 
-/**
- * Stop a process and its descendants. On POSIX the child was started as the leader of
- * its own process group, which is signalled and checked as a whole (TERM, then KILL after
- * a grace period); on Windows taskkill /T removes the tree. Returns whether the stop succeeded.
- */
-export function killTree(pid) {
-  if (!pid) return false;
+function signalChild(child) {
+  try { child.kill("SIGKILL"); } catch {}
+}
+
+function taskkillArgs(pid) {
+  return ["/T", "/F", "/PID", String(pid)];
+}
+
+/** The second stop signal leaves no time for asynchronous cleanup. */
+export function forceStop(pid) {
+  if (!pid) return;
+  if (!IS_WIN) {
+    if (groupSignal(pid, "SIGKILL") !== "failed") return;
+  } else {
+    const taskkill = findTaskkill();
+    if (taskkill && spawnSync(taskkill, taskkillArgs(pid), { windowsHide: true, timeout: 1000 }).status === 0) return;
+  }
+  try { process.kill(pid, "SIGKILL"); } catch {}
+}
+
+async function stopTree(child, exited) {
+  if (!child.pid) return false;
   if (IS_WIN) {
     const taskkill = findTaskkill();
-    if (taskkill) {
-      const r = spawnSync(taskkill, ["/T", "/F", "/PID", String(pid)], { windowsHide: true, encoding: "utf8", timeout: 10000 });
-      if (r.status === 0 && !r.error) return true;
+    const error = taskkill ? await new Promise((resolve) => {
+      execFile(taskkill, taskkillArgs(child.pid), { windowsHide: true, timeout: TASKKILL_TIMEOUT_MS }, resolve);
+    }) : true;
+    if (!error) return waitUntil(exited, EXIT_WAIT_MS);
+    if (exited() || child.exitCode !== null || child.signalCode !== null) return !error.killed;
+  } else {
+    const gone = () => groupSignal(child.pid, 0) === "gone";
+    const term = groupSignal(child.pid, "SIGTERM");
+    if (term !== "failed") {
+      if (term === "gone" || await waitUntil(gone, KILL_GRACE_MS)) return waitUntil(exited, EXIT_WAIT_MS);
+      if (groupSignal(child.pid, "SIGKILL") !== "failed") {
+        return waitUntil(() => exited() && gone(), EXIT_WAIT_MS);
+      }
     }
-    // Best-effort fallback stops only the main process; descendants cannot be confirmed.
-    try { process.kill(pid); } catch {}
-    return false;
   }
-  let signalledGroup = false;
-  try { process.kill(-pid, "SIGTERM"); signalledGroup = true; } catch {
-    try { process.kill(pid, "SIGTERM"); } catch { return !groupAlive(pid); }
-  }
-  const until = Date.now() + KILL_GRACE_MS;
-  const sleeper = new Int32Array(new SharedArrayBuffer(4));
-  const check = () => (signalledGroup ? groupAlive(pid) : alive(pid));
-  while (Date.now() < until && check()) Atomics.wait(sleeper, 0, 0, 100);
-  if (check()) {
-    try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch {} }
-  }
-  return !check();
+  // Killing only agy gives no confirmation about its descendants.
+  signalChild(child);
+  await waitUntil(exited, EXIT_WAIT_MS);
+  return false;
 }
 
 /**
  * One headless run. Resolves to { exitCode, result, init, tools, text, conversationId,
  * stderr, timedOut, cancelled, spawnError, stdinError }.
  * hooks.onEvent receives compact progress records; hooks.shouldStop() is polled once a
- * second and stops the run when it returns true.
+ * second and stops the run when it returns true. hooks.onExit runs when agy exits,
+ * before waiting for its output pipes to close.
  */
 export function runAgyOnce(exe, opts, hooks = {}) {
   const { args, viaStdin } = buildArgs(opts);
@@ -361,7 +386,12 @@ export function runAgyOnce(exe, opts, hooks = {}) {
     let killFailed = false;
     let stdinError = null;
     let settled = false;
-    let forceClose = null;
+    let exited = false;
+    let closed = false;
+    let stopPromise = null;
+    let closeTimer = null;
+    let exitCode = null;
+    let exitSignal = null;
     const handle = (line) => {
       if (!line) return;
       let ev;
@@ -385,68 +415,80 @@ export function runAgyOnce(exe, opts, hooks = {}) {
       child.stdin.on("error", (e) => { stdinError = e.code || e.message; });
       child.stdin.end(JSON.stringify({ event: "user", message: { content: opts.prompt } }) + "\n");
     }
-    const stopChild = () => {
-      if (!killTree(child.pid)) killFailed = true;
-      if (!forceClose) {
-        forceClose = setTimeout(() => {
-          try { child.stdout?.destroy(); child.stderr?.destroy(); } catch {}
-          try { child.unref(); } catch {}
-          finish({ exitCode: null, timedOut, cancelled, killFailed });
-        }, KILL_GRACE_MS + 2000);
-      }
+    const finish = (extra = {}) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(backstop);
+      clearInterval(poller);
+      clearTimeout(closeTimer);
+      handle(buf.trim());
+      // Exit code 3 means agy reached its print timeout only when a limit was set.
+      resolve({ exitCode, signalCode: exitSignal, stderr, ...col.state,
+        timedOut: timedOut || (exitCode === 3 && Boolean(opts.timeoutSec)), cancelled, killFailed, stdinError, ...extra });
     };
-    // agy enforces --print-timeout itself; this backstop covers a hang, and the poller
-    // carries out a cancel request. Without a time limit there is no backstop; a limit beyond
-    // what a timer can hold (about 24 days) is left to agy alone.
+    const abandonPipes = () => {
+      killFailed = true;
+      child.stdin?.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.unref();
+      finish();
+    };
+    const stopChild = () => {
+      if (!stopPromise) {
+        clearTimeout(backstop);
+        clearTimeout(closeTimer);
+        if (IS_WIN && exited) {
+          abandonPipes();
+          stopPromise = Promise.resolve();
+          return stopPromise;
+        }
+        stopPromise = stopTree(child, () => exited).then((confirmed) => {
+          killFailed = !confirmed;
+          if (closed) finish();
+          else closeTimer = setTimeout(abandonPipes, EXIT_WAIT_MS);
+        });
+      }
+      return stopPromise;
+    };
+    // agy enforces --print-timeout; the backstop covers a hang. A limit beyond what a
+    // timer can hold (about 24 days) is left to agy alone.
     const backstopMs = opts.timeoutSec ? (opts.timeoutSec + 15) * 1000 : null;
-    const backstop = backstopMs && backstopMs <= MAX_TIMER_MS ? setTimeout(() => { timedOut = true; stopChild(); }, backstopMs) : null;
+    const backstop = backstopMs && backstopMs <= MAX_TIMER_MS ? setTimeout(() => {
+      timedOut = true;
+      stopChild();
+    }, backstopMs) : null;
     const poller = hooks.shouldStop ? setInterval(() => {
       if (!cancelled && hooks.shouldStop()) { cancelled = true; stopChild(); }
     }, 1000) : null;
-    // A stop is confirmed when agy itself is seen to exit, whatever taskkill or the group
-    // check reported: on Windows, taskkill fails when agy has just ended on its own (for
-    // instance from the same Ctrl+C), which is a confirmed stop, not an unconfirmed one.
-    let exited = false;
-    child.on("exit", () => { exited = true; });
-    const finish = (extra) => {
-      if (settled) return;
-      settled = true;
-      if (backstop) clearTimeout(backstop);
-      if (poller) clearInterval(poller);
-      if (forceClose) clearTimeout(forceClose);
-      handle(buf.trim());
-      const r = { stderr, init: col.state.init, result: col.state.result, tools: col.state.tools, text: col.state.text,
-        conversationId: col.state.conversationId, timedOut, cancelled, killFailed, stdinError, ...extra };
-      resolve({ ...r, killFailed: Boolean(r.killFailed) && !exited });
-    };
-    child.on("error", (e) => finish({ exitCode: null, spawnError: e.message }));
-    // agy exits with code 3 when its --print-timeout runs out; without a limit, code 3 is an
-    // ordinary failure and is reported with its exit code.
-    child.on("close", (code) => finish({ exitCode: code, timedOut: timedOut || (code === 3 && Boolean(opts.timeoutSec)) }));
+    child.on("error", (e) => {
+      if (!child.pid) finish({ spawnError: e.message });
+    });
+    child.on("exit", (code, signal) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = signal;
+      hooks.onExit?.();
+      clearTimeout(backstop);
+      if (!stopPromise) {
+        closeTimer = setTimeout(() => {
+          if (IS_WIN) abandonPipes();
+          else stopChild();
+        }, EXIT_WAIT_MS);
+      }
+    });
+    child.on("close", () => {
+      closed = true;
+      if (!stopPromise) finish();
+    });
   });
 }
 
-/**
- * Run with retries for the known transient Windows failures. With a deadline (ms since
- * epoch, from --timeout) every attempt gets only the time that is left; without one there
- * is no time limit.
- */
-export async function runAgy(exe, opts, hooks = {}, { retries = 2, delays = [2000, 5000] } = {}) {
-  let last = null;
-  const cancelledResult = () => ({ exitCode: null, timedOut: false, cancelled: true, stderr: "", tools: [], text: "", result: null, init: null, conversationId: null });
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    if (hooks.shouldStop?.()) return last ? { ...last, cancelled: true } : cancelledResult();
-    const left = opts.deadline ? Math.floor((opts.deadline - Date.now()) / 1000) : opts.timeoutSec;
-    const minNeeded = attempt === 0 ? 5 : MIN_ATTEMPT_SEC;
-    if (opts.deadline && left < minNeeded) {
-      if (last) break;
-      return { exitCode: null, timedOut: true, notStarted: true, stderr: "", tools: [], text: "", result: null, init: null, conversationId: null };
-    }
-    last = await runAgyOnce(exe, { ...opts, timeoutSec: left }, hooks);
-    const errText = `${last.result?.error || ""}\n${last.stderr || ""}`;
-    if (last.cancelled || hooks.shouldStop?.() || !isTransientError(errText) || attempt === retries) break;
-    hooks.onEvent?.({ kind: "retry", attempt: attempt + 1, reason: errText.trim().split("\n")[0] });
-    await new Promise((r) => setTimeout(r, delays[attempt] ?? 5000));
-  }
-  return last;
+/** Run once, after checking cancellation and the remaining time budget. */
+export async function runAgy(exe, opts, hooks = {}) {
+  const empty = { exitCode: null, stderr: "", tools: [], text: "", result: null, init: null, conversationId: null };
+  if (hooks.shouldStop?.()) return { ...empty, cancelled: true, notStarted: true };
+  const left = opts.deadline ? Math.floor((opts.deadline - Date.now()) / 1000) : opts.timeoutSec;
+  if (opts.deadline && left < 5) return { ...empty, timedOut: true, notStarted: true };
+  return runAgyOnce(exe, { ...opts, timeoutSec: left }, hooks);
 }

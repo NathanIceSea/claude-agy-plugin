@@ -11,70 +11,46 @@ test("tokenize honours quotes and rejects unterminated quotes", () => {
   assert.throws(() => tokenize(`--model "unterminated`), ArgError);
 });
 
-test("parseWithSpec: boolean, value and optional-value flags, strict per subcommand", () => {
-  const r = parseWithSpec(["--write", "--model", "flash", "--resume", "fix", "it"], SPECS.ask, { stopAtText: true });
-  assert.equal(r.flags.write, true);
-  assert.equal(r.flags.model, "flash");
-  assert.equal(r.flags.resume, true, "a non-id word after --resume is not consumed");
-  assert.deepEqual(r.rest, ["fix", "it"]);
-
-  const r2 = parseWithSpec(["--resume", "11111111-2222-3333-4444-555555555555", "go"], SPECS.ask, { stopAtText: true });
-  assert.equal(r2.flags.resume, "11111111-2222-3333-4444-555555555555");
-  assert.equal(parseWithSpec(["--resume", "20261128-195112-a3f9"], SPECS.ask, { stopAtText: true }).flags.resume, "20261128-195112-a3f9");
-  assert.equal(parseWithSpec(["--effort=high"], SPECS.ask, { stopAtText: true }).flags.effort, "high");
+test("splitInput validates options and keeps the literal prompt", () => {
+  const r = splitInput('  --auto --model "gemini-4-hydrogen-high" --prompt\r\n  What\'s up?\r\n--test "literal  ', SPECS.rescue);
+  assert.deepEqual(r, {
+    flags: { auto: true, model: "gemini-4-hydrogen-high" },
+    text: 'What\'s up?\r\n--test "literal',
+  });
+  assert.deepEqual(splitInput("--base main", SPECS.review), { flags: { base: "main" }, text: "" });
+  assert.equal(splitInput("\uFEFF--read --prompt hi", SPECS.ask).flags.read, true);
+  for (const [text, error] of [
+    ["--read stray text", /after the final --prompt/],
+    ["--read What's next?", /after the final --prompt/],
+    ["--prompt  ", /needs request text/],
+    ["--prompt=hi", /without =/],
+    ["--model --prompt hi", /--model needs a value/],
+    ["--frobnicate --prompt hi", /Unknown option --frobnicate/],
+    ["--allow-sensitive --prompt hi", /Unknown option --allow-sensitive/],
+    ["--protect-sensitive --prompt hi", /Unknown option --protect-sensitive/],
+    ["--auto=false --prompt hi", /takes no value/],
+    ["--auto --write --prompt hi", /Choose one access level/],
+    ["--write --prompt hi", /Unknown option --write/],
+  ]) assert.throws(() => splitInput(text, text === "--write --prompt hi" ? SPECS.review : SPECS.ask), error);
 });
 
-test("rejects typos, boolean values, flag-swallowing, conflicting levels and disallowed command flags", () => {
-  assert.throws(() => parseWithSpec(["--auto=false"], SPECS.ask, { stopAtText: true }), /takes no value/);
-  assert.throws(() => parseWithSpec(["--read", "--auto"], SPECS.ask, { stopAtText: true }), /Choose one access level/);
-  assert.throws(() => parseWithSpec(["--allow-sensitive", "--protect-sensitive"], SPECS.ask, { stopAtText: true }), /not both/);
-  assert.throws(() => parseWithSpec(["--model", "--all"], SPECS.ask, { stopAtText: true }), /needs a value/);
-  assert.throws(() => parseWithSpec(["--model", "--dry-run"], SPECS.cleanup), /Unknown option --model/);
-  assert.throws(() => parseWithSpec(["--older-than", "--all"], SPECS.cleanup), /needs a value/);
-  assert.throws(() => parseWithSpec(["--wait"], SPECS.cancel), /Unknown option --wait/);
-  assert.throws(() => parseWithSpec(["--write"], SPECS.review, { stopAtText: true }), /Unknown option --write/);
-  assert.throws(() => parseWithSpec(["--auto"], SPECS["adversarial-review"], { stopAtText: true }), /Unknown option --auto/);
-  assert.throws(() => parseWithSpec(["--auto"], SPECS.transfer, { stopAtText: true }), /Unknown option --auto/);
-  assert.throws(() => parseWithSpec(["--resume"], SPECS.transfer, { stopAtText: true }), /Unknown option --resume/);
-  assert.throws(() => parseWithSpec(["a", "b"], SPECS.status), /Unexpected argument/);
+test("resume consumes an optional full UUID or short id", () => {
+  for (const id of ["fF123B", "ff123bC", "ff123bac", "FFFFFFFF-1111-2222-3333-444444444444"]) {
+    assert.equal(splitInput(`--resume "${id}" --prompt hello`, SPECS.ask).flags.resume, id);
+    assert.equal(splitInput(`--resume=${id} --prompt hello`, SPECS.ask).flags.resume, id);
+  }
+  assert.equal(splitInput("--resume --prompt What's next?", SPECS.ask).flags.resume, true);
+  assert.equal(splitInput("--resume", SPECS.ask).flags.resume, true);
+  for (const bad of ["What's", "f1234", "abcdefghi", "1234567890", "20261128-195112-a3f9"]) {
+    assert.throws(() => splitInput(`--resume ${bad} --prompt hi`, SPECS.ask), /full UUID or a 6 to 8 digit hexadecimal short id/);
+  }
 });
 
-test("splitInput reads only leading flags, validates them, and keeps request verbatim", () => {
-  const r = splitInput(`--auto --model "Gemini 4 Hydrogen (High)"  Fix the bug.\nThen run --tests please.`, SPECS.rescue);
-  assert.equal(r.flags.auto, true);
-  assert.equal(r.flags.model, "Gemini 4 Hydrogen (High)");
-  assert.equal(r.text, "Fix the bug.\nThen run --tests please.");
-
-  const rev = splitInput("--base main\n\nfocus on error handling", SPECS.review);
-  assert.equal(rev.flags.base, "main");
-  assert.equal(rev.text, "focus on error handling");
-
-  assert.deepEqual(splitInput("", SPECS.review), { flags: {}, text: "" });
-  assert.equal(splitInput("﻿--read hi", SPECS.ask).flags.read, true, "a BOM is ignored");
-  assert.throws(() => splitInput("--frobnicate the thing", SPECS.ask), /Unknown option --frobnicate/);
-  assert.throws(() => splitInput("--auto=false hi", SPECS.ask), /takes no value/);
-});
-
-test("splitInput: --resume takes an id only and preserves apostrophes in request text", () => {
-  const a = splitInput("--resume and also this", SPECS.ask);
-  assert.equal(a.flags.resume, true);
-  assert.equal(a.text, "and also this");
-  const b = splitInput("--resume What's next?", SPECS.ask);
-  assert.equal(b.flags.resume, true);
-  assert.equal(b.text, "What's next?");
-  assert.equal(splitInput("--resume 20261128-195112-a3f9 more", SPECS.ask).flags.resume, "20261128-195112-a3f9");
-});
-
-test("parseArgv separates subcommand, transport options and rejects flag-swallowing", () => {
-  const r = parseArgv(["status", "--cwd", "/repo", "--input", "/in.txt", "20261128-195112-a3f9", "--wait"]);
-  assert.equal(r.sub, "status");
-  assert.deepEqual(r.transport, { cwd: "/repo", input: "/in.txt" });
-  assert.deepEqual(r.tokens, ["20261128-195112-a3f9", "--wait"]);
-  const p = parseArgv(["cleanup", "--preview", "--input", "/in.txt"]);
-  assert.equal(p.transport.preview, true);
-  assert.throws(() => parseArgv(["ask", "--input"]), /--input needs a value/);
-  assert.throws(() => parseArgv(["ask", "--cwd", "--input", "/in.txt"]), /--cwd needs a value/);
-  assert.throws(() => parseArgv(["cleanup", "--preview=false"]), /--preview takes no value/);
+test("parseArgv handles transport options before a literal prompt", () => {
+  const argv = parseArgv(["ask", "--cwd", "C:/test", "--input", "prompt.txt", "--prompt", "--input", "literal"]);
+  assert.deepEqual(argv, { sub: "ask", transport: { cwd: "C:/test", input: "prompt.txt" }, tokens: ["--prompt", "--input", "literal"] });
+  assert.throws(() => parseArgv(["ask", "--input", "--model"]), /needs a value/);
+  assert.throws(() => parseWithSpec(["--prompt", "hi"], SPECS.status), /Unknown option --prompt/);
 });
 
 test("parseDuration and parseSeconds", () => {

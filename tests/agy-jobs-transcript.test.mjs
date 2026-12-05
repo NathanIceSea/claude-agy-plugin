@@ -1,17 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import {
-  ARGV_PROMPT_LIMIT, agyVersion, buildArgs, createEventCollector, describeListProblem, findAgy, isTransientError, killTree, listModels,
+  ARGV_PROMPT_LIMIT, agyVersion, buildArgs, createEventCollector, describeListProblem, describeFailure, findAgy, listModels,
   parseConversationList,
 } from "../plugins/agy/scripts/lib/agy.mjs";
 import {
   JOB_ID_RE, assertJobId, beat, cancelRequested, claimJob, createJob, finishJob, jobPaths, latestConversationJob,
   listJobs, markConversationsDeleted, newJobId, pruneJobs, readJob, reconcile, requestCancel, reserveJobId, updateJob,
 } from "../plugins/agy/scripts/lib/jobs.mjs";
-import { IS_WIN, findOnPath } from "../plugins/agy/scripts/lib/paths.mjs";
+import { findOnPath } from "../plugins/agy/scripts/lib/paths.mjs";
 import * as ledger from "../plugins/agy/scripts/lib/ledger.mjs";
 import { claudeSessionInfo, currentClaudeSession, pickTranscript, validateSource } from "../plugins/agy/scripts/lib/transcript.mjs";
 import { SESSION_HOOK, tempDir } from "./helpers.mjs";
@@ -76,7 +76,7 @@ test("parseConversationList: rows by leading UUID, empty list by its first line,
   // Rows are found without the header too (only the leading UUID is required).
   assert.equal(parseConversationList(table.split("\n").slice(1).join("\n")).map.size, 2);
 
-  for (const text of ["No saved conversations found.", "No saved conversations.", "no conversations\nRun agy to start one."]) {
+  for (const text of ["No saved conversations found.", " \n NO SAVED CONVERSATIONS FOUND \r\n"]) {
     const empty = parseConversationList(text);
     assert.equal(empty.ok, true, text);
     assert.equal(empty.map.size, 0, text);
@@ -90,7 +90,7 @@ test("parseConversationList: rows by leading UUID, empty list by its first line,
   assert.deepEqual(partial.unreadRows, [odd]);
 
   // Neither rows nor a leading "no ... conversations" line: unrecognized, with the raw text.
-  for (const text of ["unexpected error output", "", "Warning: update available\nNo saved conversations found."]) {
+  for (const text of ["unexpected error output", "No access to saved conversations.", "no conversations\nRun agy to start one.", "", "Warning: update available\nNo saved conversations found."]) {
     const bad = parseConversationList(text);
     assert.equal(bad.ok, false, JSON.stringify(text));
     assert.equal(bad.reason, "unrecognized");
@@ -100,12 +100,6 @@ test("parseConversationList: rows by leading UUID, empty list by its first line,
   assert.match(describeListProblem({ ok: false, reason: "unrecognized", raw: "" }), /printed nothing/);
   assert.match(describeListProblem({ ok: false, reason: "failed", detail: "exit 1: boom" }), /could not be read \(exit 1: boom\)/);
   assert.equal(describeListProblem({ ok: true, map: new Map(), unreadRows: [] }), "");
-});
-
-test("transient errors", () => {
-  assert.ok(isTransientError("backend returned an empty conversation id"));
-  assert.ok(isTransientError("its database was initialized by another opener"));
-  assert.ok(!isTransientError("authentication required"));
 });
 
 test("job records: id validation, atomic claim/cancel/finish, stale reconcile and deleted filter", () => {
@@ -190,7 +184,7 @@ test("job records: id validation, atomic claim/cancel/finish, stale reconcile an
   delete process.env.AGY_CC_HOME;
 });
 
-test("ledger: track, touch, resolveIds, annotate, reconcileMissing and one-time pending token", () => {
+test("ledger: track, touch, resolveIds, annotate, reconcileMissing", () => {
   process.env.AGY_CC_HOME = tempDir();
   const id1 = "aaaaaaaa-1111-2222-3333-444444444444";
   const id2 = "bbbbbbbb-1111-2222-3333-444444444444";
@@ -202,7 +196,12 @@ test("ledger: track, touch, resolveIds, annotate, reconcileMissing and one-time 
   assert.equal(ledger.touch("external-uuid"), null, "untracked ids stay untracked");
   assert.equal(ledger.list({ claudeSession: "s1" }).length, 1);
 
-  assert.deepEqual(ledger.resolveIds(["aaaaaaaa"]).ids, [id1]);
+  assert.deepEqual(ledger.resolveIds(["AAAAAA"]).ids, [id1]);
+  assert.deepEqual(ledger.resolveIds([id1.toUpperCase()]).ids, [id1]);
+  assert.match(ledger.resolveIds(["aaaaaaaa-1"]).errors[0], /full UUID or a 6 to 8 digit/);
+  const external = "eeeeeeee-1111-2222-3333-444444444444";
+  assert.deepEqual(ledger.resolveIds([external], { allowExternal: true }).ids, [external]);
+  assert.match(ledger.resolveIds(["eeeeee"], { allowExternal: true }).errors[0], /external conversation requires a full UUID/);
   assert.equal(ledger.resolveIds(["aaa"]).errors.length, 1, "prefix < 6 rejected");
 
   const agyMap = new Map([[id1, { size: "1.2 MB", modifiedAt: Date.now(), status: "DONE", title: "x" }]]);
@@ -210,7 +209,7 @@ test("ledger: track, touch, resolveIds, annotate, reconcileMissing and one-time 
   for (const bad of [{ ok: false, reason: "unrecognized", raw: "?" }, { ok: false, reason: "failed", detail: "exit 1" }, null]) {
     const badAnn = ledger.annotate(ledger.list(), bad);
     assert.ok(badAnn.every((c) => !c.missing && !c.activityKnown && c.activeSource === "plugin"));
-    assert.equal(ledger.reconcileMissing(badAnn), 0);
+    assert.deepEqual(ledger.reconcileMissing(badAnn), []);
   }
   assert.equal(ledger.isTracked(id2), true);
 
@@ -220,9 +219,13 @@ test("ledger: track, touch, resolveIds, annotate, reconcileMissing and one-time 
 
   // Entries created concurrently around/after queriedAt are not marked missing.
   const id3 = "cccccccc-1111-2222-3333-444444444444";
+  const touched = "dddddddd-1111-2222-3333-444444444444";
   const queriedAt = Date.now() - 1000;
   ledger.track({ id: id3, workspace: "/w", claudeSession: "s1", kind: "ask", preview: "fresh", jobId: "j3", at: new Date().toISOString() });
+  ledger.track({ id: touched, workspace: "/w", kind: "ask", at: t0 });
   const ann = ledger.annotate(ledger.list(), { ok: true, map: agyMap, unreadRows: [] }, { queriedAt });
+  assert.ok(ann.find((c) => c.id === touched).missing);
+  ledger.touch(touched);
   const a1 = ann.find((c) => c.id === id1);
   const a2 = ann.find((c) => c.id === id2);
   const a3 = ann.find((c) => c.id === id3);
@@ -231,29 +234,25 @@ test("ledger: track, touch, resolveIds, annotate, reconcileMissing and one-time 
   assert.equal(a1.missing, false);
   assert.equal(a2.missing, true);
   assert.equal(a3.missing, false, "concurrently created entry is not marked missing");
-  assert.equal(ledger.reconcileMissing(ann, { queriedAt }), 1);
+  assert.deepEqual(ledger.reconcileMissing(ann, { queriedAt }), [id2]);
+  assert.equal(ledger.isTracked(touched), true);
   assert.equal(ledger.isTracked(id2), false);
   assert.equal(ledger.isTracked(id3), true);
 
-  const tok = ledger.savePending([{ id: id1, lastActiveAt: 1000 }], "/agy:cleanup");
-  const taken = ledger.takePending(tok);
-  assert.deepEqual(taken.ids, [id1]);
-  assert.equal(taken.items[0].lastActiveAt, 1000);
-  assert.throws(() => ledger.takePending(tok), /Unknown or outdated/, "token is one-time");
   delete process.env.AGY_CC_HOME;
 });
 
 test("session id: Claude Code's variable first, then the hook's", () => {
-  const saved = { a: process.env.CLAUDE_CODE_SESSION_ID, b: process.env.AGY_CC_CLAUDE_SESSION };
+  const saved = { a: process.env.CLAUDE_CODE_SESSION_ID, b: process.env.AGY_CC_CLAUDE_SESSION_ID };
   delete process.env.CLAUDE_CODE_SESSION_ID;
-  delete process.env.AGY_CC_CLAUDE_SESSION;
+  delete process.env.AGY_CC_CLAUDE_SESSION_ID;
   assert.deepEqual(claudeSessionInfo(), { id: null, source: null });
-  process.env.AGY_CC_CLAUDE_SESSION = "from-hook";
+  process.env.AGY_CC_CLAUDE_SESSION_ID = "from-hook";
   assert.deepEqual(claudeSessionInfo(), { id: "from-hook", source: "the plugin's SessionStart hook" });
   process.env.CLAUDE_CODE_SESSION_ID = "from-claude";
   assert.deepEqual(claudeSessionInfo(), { id: "from-claude", source: "Claude Code" });
   assert.equal(currentClaudeSession(), "from-claude");
-  for (const [k, v] of [["CLAUDE_CODE_SESSION_ID", saved.a], ["AGY_CC_CLAUDE_SESSION", saved.b]]) {
+  for (const [k, v] of [["CLAUDE_CODE_SESSION_ID", saved.a], ["AGY_CC_CLAUDE_SESSION_ID", saved.b]]) {
     if (v === undefined) delete process.env[k]; else process.env[k] = v;
   }
 });
@@ -305,18 +304,21 @@ test("transcript picking: --source is validated; otherwise only the hook's path,
   delete process.env.CLAUDE_CONFIG_DIR;
 });
 
-test("session-hook writes AGY_CC_CLAUDE_SESSION and AGY_CC_TRANSCRIPT to CLAUDE_ENV_FILE silently", () => {
+test("session-hook replaces its exports and preserves unrelated content", () => {
   const envFile = join(tempDir(), "claude.env");
-  const r = spawnSync(process.execPath, [SESSION_HOOK], {
-    input: JSON.stringify({ session_id: "sess-123", transcript_path: "/tmp/a'b.jsonl" }),
-    env: { ...process.env, CLAUDE_ENV_FILE: envFile },
-    encoding: "utf8",
-  });
-  assert.equal(r.status, 0);
-  assert.equal(r.stdout, "", "SessionStart hook prints nothing");
-  const body = readFileSync(envFile, "utf8");
-  assert.match(body, /export AGY_CC_CLAUDE_SESSION='sess-123'/);
-  assert.match(body, /export AGY_CC_TRANSCRIPT='\/tmp\/a'"'"'b\.jsonl'/);
+  const other = "# comment\r\nexport KEEP='one'\r\n\r\nexport OTHER='two'\n";
+  writeFileSync(envFile, other + "export AGY_CC_CLAUDE_SESSION='legacy'\n");
+  for (const id of ["sess-first", "sess-second"]) {
+    const r = spawnSync(process.execPath, [SESSION_HOOK], {
+      input: JSON.stringify({ session_id: id, transcript_path: "/tmp/a'b.jsonl" }),
+      env: { ...process.env, CLAUDE_ENV_FILE: envFile },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0);
+    assert.equal(r.stdout + r.stderr, "");
+  }
+  assert.equal(readFileSync(envFile, "utf8"), other +
+    "export AGY_CC_CLAUDE_SESSION_ID='sess-second'\nexport AGY_CC_TRANSCRIPT='/tmp/a'\"'\"'b.jsonl'\n");
 });
 
 test("agyVersion and listModels honor sub-second remaining budgets without amplifying to 1000 ms", () => {
@@ -327,7 +329,7 @@ test("agyVersion and listModels honor sub-second remaining budgets without ampli
   writeFileSync(slow, "setTimeout(() => console.log('1.2.3'), 1500);\n");
   try {
     // Expired deadline skips spawning altogether.
-    assert.equal(agyVersion(slow, { deadline: Date.now() - 100 }), null);
+    assert.equal(agyVersion(slow, { deadline: Date.now() - 100 }).state, "failed");
     const mExp = listModels(slow, { force: true, deadline: Date.now() - 100 });
     assert.equal(mExp.live, false);
     assert.equal(mExp.state, "failed");
@@ -335,7 +337,7 @@ test("agyVersion and listModels honor sub-second remaining budgets without ampli
 
     // Short positive budget (80 ms) must not be amplified to 1000 ms.
     const t0 = Date.now();
-    assert.equal(agyVersion(slow, 80), null);
+    assert.match(agyVersion(slow, 80).error, /timed out/);
     assert.ok(Date.now() - t0 < 800, "agyVersion did not amplify timeout to 1000 ms");
 
     const t1 = Date.now();
@@ -356,8 +358,12 @@ test("agyVersion reads stdout of a successful call only", () => {
   const fail = join(dir, "fail-agy.mjs");
   writeFileSync(ok, "console.log('agy 1.5.20');\n");
   writeFileSync(fail, "process.stdout.write('1.2.3'); process.stderr.write('update to 9.9.9 failed\\n'); process.exit(1);\n");
-  assert.equal(agyVersion(ok), "1.5.20");
-  assert.equal(agyVersion(fail), null, "a failed call gives no version, whatever it printed");
+  assert.deepEqual(agyVersion(ok), { state: "ok", version: "1.5.20" });
+    assert.deepEqual(agyVersion(fail), { state: "failed", error: "exit 1: update to 9.9.9 failed" });
+  const unknown = join(dir, "unknown.mjs");
+  writeFileSync(unknown, "console.log('new layout');");
+  assert.deepEqual(agyVersion(unknown), { state: "unrecognized", raw: "new layout\n" });
+  assert.equal(describeFailure({ status: null, signal: "SIGTERM" }), "killed by SIGTERM");
 });
 
 test("findAgy resolves relative AGY_BIN to an absolute path immediately", () => {
@@ -397,26 +403,5 @@ test("reserveJobId exclusively creates unique job directories and retries on col
     Math.random = origRandom;
     if (prevHome === undefined) delete process.env.AGY_CC_HOME;
     else process.env.AGY_CC_HOME = prevHome;
-  }
-});
-
-test("killTree on Windows reports unconfirmed (false) when falling back without taskkill", async () => {
-  if (!IS_WIN) return;
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { stdio: "ignore", windowsHide: true });
-  const prevRoot = process.env.SystemRoot;
-  const prevWindir = process.env.windir;
-  const prevPath = process.env.PATH;
-  try {
-    delete process.env.SystemRoot;
-    delete process.env.windir;
-    process.env.PATH = ".";
-    const confirmed = killTree(child.pid);
-    assert.equal(confirmed, false, "main-process fallback must not claim tree termination was confirmed");
-    await new Promise((r) => child.once("close", r));
-  } finally {
-    if (prevRoot !== undefined) process.env.SystemRoot = prevRoot;
-    if (prevWindir !== undefined) process.env.windir = prevWindir;
-    process.env.PATH = prevPath;
-    try { child.kill(); } catch {}
   }
 });

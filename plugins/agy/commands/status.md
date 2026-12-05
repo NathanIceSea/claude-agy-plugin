@@ -1,6 +1,6 @@
 ---
 description: Show agy jobs in this workspace, or one job's progress (add --wait to wait for it)
-argument-hint: "[job-id] [--wait] [--lines <n>]"
+argument-hint: "[job-id [--wait] | --lines <n>]"
 allowed-tools: Bash(node:*), Write
 ---
 

@@ -19,7 +19,8 @@ Steps (run each command in the foreground, not with `run_in_background`):
 Report the result and, for anything failing, the fix:
 
 - agy not found → `/agy:install`, or set `AGY_BIN`.
-- version too old → `/agy:update`.
+- version below the minimum → `/agy:update`.
+- version FAILED or NOT RECOGNIZED → show agy's exit status and error, or relay the version output so the user can check it.
 - model list FAILED → if agy is not signed in, run `agy` once in a terminal to sign in; otherwise report agy's error.
 - model list NOT RECOGNIZED → agy's output changed in a way the plugin does not read; show what agy printed and suggest updating the plugin.
 - sandbox not available → read and write runs work without terminal commands, and `--auto` is unavailable.

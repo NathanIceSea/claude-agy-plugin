@@ -2,11 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join, resolve } from "node:path";
 import {
-  LOCAL_GIT_COMMANDS, REMOTE_COMMANDS, buildPolicy, buildSettings, commandDenyRules, protectsSensitive, resolveLevel, secretLine,
+  LOCAL_GIT_COMMANDS, REMOTE_COMMANDS, buildPolicy, buildSettings, commandDenyRules, isValidRulePath, resolveLevel,
 } from "../plugins/agy/scripts/lib/access.mjs";
 
 const ROOT = resolve("/work/repo");
-const SECRET = `read_file(${join(ROOT, ".env")})`;
 const GIT_DIR = `write_file(${join(ROOT, ".git")})`;
 
 test("resolveLevel: explicit flags win, falling back to default", () => {
@@ -16,15 +15,8 @@ test("resolveLevel: explicit flags win, falling back to default", () => {
   assert.equal(resolveLevel({ auto: true }, "read"), "auto");
 });
 
-test("protectsSensitive: on by default for read, opt-in for write and auto", () => {
-  assert.equal(protectsSensitive("read", {}), true);
-  assert.equal(protectsSensitive("read", { "allow-sensitive": true }), false);
-  assert.equal(protectsSensitive("write", {}), false);
-  assert.equal(protectsSensitive("auto", { "protect-sensitive": true }), true);
-});
-
-test("read level: read-only sandbox, no writes, no MCP, secrets denied", () => {
-  const s = buildSettings({ level: "read", sandbox: true, sensitiveRules: [SECRET] });
+test("read level: read-only sandbox, no writes, no MCP", () => {
+  const s = buildSettings({ level: "read", sandbox: true });
   assert.equal(s.agentMode, "");
   assert.equal(s.toolPermission, "proceed-in-sandbox");
   assert.equal(s.enableTerminalSandbox, true);
@@ -32,7 +24,6 @@ test("read level: read-only sandbox, no writes, no MCP, secrets denied", () => {
   assert.deepEqual(s.permissions.allow, ["read_url(*)", "execute_url(*)"]);
   assert.ok(s.permissions.deny.includes("write_file(*)"));
   assert.ok(s.permissions.deny.includes("mcp(*)"));
-  assert.ok(s.permissions.deny.includes(SECRET));
   assert.ok(!s.permissions.deny.includes("command(*)"), "commands run in the read-only sandbox");
 });
 
@@ -200,9 +191,11 @@ test("commandDenyRules emits literal prefixes plus one compact start-of-line RE2
   assert.ok(Date.now() - t0 < 200, "regex stays linear on long inputs");
 });
 
-test("every path rule is absolute and glob-free", () => {
+test("git directory path rules are absolute and glob-free", () => {
+  assert.equal(isValidRulePath(join(ROOT, "bad\npath")), false);
+  assert.equal(isValidRulePath("relative"), false);
   for (const level of ["read", "write", "auto"]) {
-    const s = buildSettings({ level, sandbox: true, sensitiveRules: [SECRET], gitDirRules: [GIT_DIR] });
+    const s = buildSettings({ level, sandbox: true, gitDirRules: [GIT_DIR] });
     for (const rule of [...s.permissions.allow, ...s.permissions.deny]) {
       const m = /^(read_file|write_file)\((.*)\)$/.exec(rule);
       if (!m || m[2] === "*") continue;
@@ -211,14 +204,12 @@ test("every path rule is absolute and glob-free", () => {
   }
 });
 
-test("policy text: header first, level facts, concise secret patterns line, denial guidance", () => {
-  const p = buildPolicy({ level: "read", root: ROOT, sandbox: true, sensitivePatterns: ".env, .env.*, *.pem, secrets/" });
+test("policy text: header first, level facts and denial guidance", () => {
+  const p = buildPolicy({ level: "read", root: ROOT, sandbox: true });
   const lines = p.split("\n");
-  assert.match(lines[0], /^SESSION POLICY: set by the caller through agy settings for this turn\./);
+  assert.match(lines[0], /^SESSION POLICY: set by the caller through agy settings for this turn\. .*not interruptions by the user\.$/);
   assert.match(p, /READ-ONLY/);
   assert.match(p, /mounted read-only/);
-  assert.ok(p.includes(secretLine(".env, .env.*, *.pem, secrets/")));
-  assert.match(p, /access-denied errors on them \(also in git output\) are expected/);
   assert.match(p, /do not retry it or work around it/);
   assert.match(p, /describe the exact changes/);
 });
@@ -228,7 +219,7 @@ test("policy text varies with level, sandbox and replacement", () => {
   const w = buildPolicy({ level: "write", root: ROOT, sandbox: true });
   assert.match(w, /WRITE/);
   assert.match(w, /leave your changes uncommitted/);
-  assert.doesNotMatch(w, /are off-limits/);
+
   const unprotected = buildPolicy({ level: "write", root: ROOT, sandbox: true, gitProtected: false });
   assert.match(unprotected, /^- Do not write inside the git directory\. No file rule enforces this/m);
   assert.doesNotMatch(unprotected, /Blocked:[^\n]*git directory/, "the Blocked line does not list a block that is not enforced");
@@ -241,6 +232,15 @@ test("policy text varies with level, sandbox and replacement", () => {
 });
 
 test("policy stays short", () => {
-  const p = buildPolicy({ level: "write", root: ROOT, sandbox: true, sensitivePatterns: ".env, .env.*, *.pem, *.key, secrets/" });
+  const p = buildPolicy({ level: "write", root: ROOT, sandbox: true });
   assert.ok(p.length < 1600, `policy is ${p.length} chars`);
+});
+
+test("every policy names secret-file patterns and exceptions with level-specific instructions", () => {
+  for (const level of ["read", "write", "auto"]) {
+    const policy = buildPolicy({ level, root: ROOT, sandbox: true });
+    assert.match(policy, /\.env\.\*.*credentials\/.*\.env\.example.*\*\.pub/);
+    assert.match(policy, level === "read" ? /If your answer depends on one, say so/ : /tests and builds may read them as usual/);
+    assert.ok(!buildSettings({ level, sandbox: true }).permissions.deny.some((rule) => rule.startsWith("read_file(")));
+  }
 });

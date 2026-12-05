@@ -5,6 +5,7 @@
 // (control handed to the user), or found missing from a recognized agy list.
 import { join } from "node:path";
 import { dataDir, ensureDir, readJson, writeJson } from "./paths.mjs";
+import { CONVERSATION_ID_FORMS, UUID_RE, isConversationId } from "./args.mjs";
 import { withLock } from "./jobs.mjs";
 
 const VERSION = 1;
@@ -74,21 +75,26 @@ export function list({ workspace = null, claudeSession = null } = {}) {
     .sort((a, b) => String(b.lastUsedAt).localeCompare(String(a.lastUsedAt)));
 }
 
-/**
- * Resolve user-typed ids (full or a unique prefix of at least 6 characters) against the
- * ledger. Returns { ids, errors }.
- */
-export function resolveIds(inputs) {
+/** Resolve conversation ids against the entire ledger. An external resume needs a UUID. */
+export function resolveIds(inputs, { allowExternal = false } = {}) {
   const all = Object.keys(load().conversations);
   const ids = [];
   const errors = [];
   for (const raw of inputs) {
-    const p = String(raw).toLowerCase();
-    if (p.length < 6) { errors.push(`"${raw}" is too short; give at least 6 characters of the id`); continue; }
-    const hits = all.filter((id) => id.startsWith(p));
+    if (!isConversationId(raw)) {
+      errors.push('Invalid conversation id "' + raw + '". Use ' + CONVERSATION_ID_FORMS + '.');
+      continue;
+    }
+    const id = raw.toLowerCase();
+    if (UUID_RE.test(id)) {
+      if (allowExternal || all.includes(id)) ids.push(id);
+      else errors.push("No tracked conversation has id " + id + ".");
+      continue;
+    }
+    const hits = all.filter((key) => key.startsWith(id));
     if (hits.length === 1) ids.push(hits[0]);
-    else if (!hits.length) errors.push(`no tracked conversation starts with "${raw}"`);
-    else errors.push(`"${raw}" matches ${hits.length} conversations; give more of the id`);
+    else if (hits.length) errors.push('Ambiguous conversation id "' + raw + '": ' + hits.join(", ") + ". Use a full UUID.");
+    else errors.push('No tracked conversation starts with "' + raw + '".' + (allowExternal ? " An external conversation requires a full UUID." : ""));
   }
   return { ids: [...new Set(ids)], errors };
 }
@@ -112,7 +118,7 @@ export function annotate(entries, agyList, { queriedAt = null } = {}) {
       ...c,
       missing: Boolean(map) && !a && !tooNew,
       size: a ? a.size : null,
-      lastActiveAt: agyAt != null ? Math.max(agyAt, pluginAt) : pluginAt,
+      lastActiveAt: agyAt ?? pluginAt,
       activeSource: agyAt != null ? "agy" : "plugin",
       activityKnown: agyAt != null,
       continuedOutside: agyAt != null && agyAt > pluginAt + OUTSIDE_MARGIN_MS,
@@ -122,49 +128,21 @@ export function annotate(entries, agyList, { queriedAt = null } = {}) {
 
 /**
  * Drop entries agy no longer has; re-verifies under the ledger lock that an entry was not
- * created or touched concurrently after `queriedAt`. Returns how many were dropped.
+ * created or touched near `queriedAt`. Returns the ids actually removed.
  */
 export function reconcileMissing(annotated, { queriedAt = null } = {}) {
   const gone = annotated.filter((c) => c.missing).map((c) => c.id);
-  if (!gone.length) return 0;
+  if (!gone.length) return [];
   const set = new Set(gone);
   return mutate((d) => {
-    let n = 0;
+    const dropped = [];
     for (const id of set) {
       const c = d.conversations[id];
       if (!c) continue;
       if (queriedAt != null && Date.parse(c.lastUsedAt) >= queriedAt - 5000) continue;
       delete d.conversations[id];
-      n++;
+      dropped.push(id);
     }
-    return n;
-  });
-}
-
-// Pending deletions: a preview stores the exact ids and their observed activity/size
-// snapshots under the ledger lock; confirmation consumes the token atomically and
-// re-checks each conversation before deleting.
-const PENDING_TTL_MS = 30 * 60 * 1000;
-function pendingFile() { return join(dataDir(), "pending-clean.json"); }
-
-export function savePending(items, scope) {
-  ensureDir(dataDir());
-  const normalized = items.map((x) => ({ id: x.id, lastActiveAt: x.lastActiveAt ?? null, size: x.size ?? null, activityKnown: Boolean(x.activityKnown) }));
-  return withLock(lockDir(), () => {
-    const token = Math.random().toString(36).slice(2, 8);
-    writeJson(pendingFile(), { token, items: normalized, scope, createdAt: new Date().toISOString() });
-    return token;
-  });
-}
-
-export function takePending(token, now = Date.now()) {
-  ensureDir(dataDir());
-  return withLock(lockDir(), () => {
-    const p = readJson(pendingFile(), null);
-    if (!p || p.token !== token) throw new Error("Unknown or outdated confirmation token. Run the preview again.");
-    if (now - Date.parse(p.createdAt) > PENDING_TTL_MS) throw new Error("The confirmation token has expired. Run the preview again.");
-    writeJson(pendingFile(), { token: null, items: [], scope: null, createdAt: p.createdAt });
-    const items = Array.isArray(p.items) ? p.items : [];
-    return { ...p, items, ids: items.map((x) => x.id) };
+    return dropped;
   });
 }

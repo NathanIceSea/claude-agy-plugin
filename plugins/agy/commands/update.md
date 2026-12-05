@@ -8,4 +8,4 @@ Run in the foreground (not with `run_in_background`), with a Bash timeout of 600
 
 `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" update`
 
-Report the version change and, when shown, the notable recent changes.
+Report the version check before and after the update, including failures or version output the plugin could not recognize. Summarize any recent changes printed by a successful changelog query.

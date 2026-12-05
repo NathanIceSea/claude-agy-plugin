@@ -7,7 +7,6 @@
 //   review            structured review output
 //   softdeny          first run: empty answer + denied_actions; a --conversation run then answers
 //   softdeny-fail     first run: empty answer + denied_actions; resume fails with exit 1 / no result
-//   transient         first run fails with "empty conversation id"; later runs answer
 //   slow              answers after a short delay (detached jobs)
 //   hang              waits 30s without finishing (cancel tests)
 //   timeout           exits with code 3 after emitting partial text + result
@@ -15,6 +14,8 @@
 //   epipe             exits immediately with code 1 without reading stdin
 //   probe-ok          runs run_command with output AGY_SANDBOX_OK
 //   probe-fake        replies AGY_SANDBOX_OK without running run_command
+import { spawn } from "node:child_process";
+import { dirname, join } from "node:path";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
@@ -33,9 +34,17 @@ const fmtDate = (ms) => {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 };
 
-if (args[0] === "--version") { console.log("1.5.23"); process.exit(0); }
+if (args[0] === "--version") {
+  record({ args });
+  if (process.env.FAKE_AGY_VERSION_FAIL === "1") { console.error("version failed"); process.exit(1); }
+  if (process.env.FAKE_AGY_VERSION_FAIL === "unknown") { console.log("new version layout"); process.exit(0); }
+  const updated = process.env.FAKE_AGY_STATE && process.env.FAKE_AGY_STATE + ".version";
+  console.log(updated && existsSync(updated) ? readFileSync(updated, "utf8") : process.env.FAKE_AGY_VERSION || "1.5.23");
+  process.exit(0);
+}
 
 if (args[0] === "models") {
+  record({ args });
   if (process.env.FAKE_AGY_MODELS_FAIL === "1") {
     process.stderr.write("error: authentication required\n");
     process.exit(1);
@@ -102,6 +111,13 @@ if (args[0] === "changelog" || args[0] === "update") {
     process.stderr.write("update network error\n");
     process.exit(1);
   }
+  if (args[0] === "update" && process.env.FAKE_AGY_VERSION_ON_UPDATE) {
+    writeFileSync(process.env.FAKE_AGY_STATE + ".version", process.env.FAKE_AGY_VERSION_ON_UPDATE);
+  }
+  if (args[0] === "changelog") {
+    console.log("FAKE_CHANGELOG");
+    process.exit(process.env.FAKE_AGY_CHANGELOG_FAIL === "1" ? 1 : 0);
+  }
   process.exit(0);
 }
 
@@ -115,8 +131,10 @@ let prompt = get("-p");
 let viaStdin = false;
 if (args.includes("-p=")) {
   viaStdin = true;
-  const line = readFileSync(0, "utf8").trim().split(/\r?\n/)[0];
-  prompt = JSON.parse(line).message.content;
+  if (scenario !== "ignore-stdin") {
+    const line = readFileSync(0, "utf8").trim().split(/\r?\n/)[0];
+    prompt = JSON.parse(line).message.content;
+  }
 }
 const settingsPath = get("--settings");
 const settings = settingsPath ? JSON.parse(readFileSync(settingsPath, "utf8")) : null;
@@ -128,7 +146,7 @@ if (counter) {
   count = existsSync(counter) ? Number(readFileSync(counter, "utf8")) || 0 : 0;
   writeFileSync(counter, String(count + 1));
 }
-record({ args, prompt, viaStdin, settings, cwd: process.cwd(), count });
+record({ args, prompt, viaStdin, settings, cwd: process.cwd(), count, pid: process.pid });
 
 const defaultConv = process.env.FAKE_AGY_CONV_ID
   || (process.env.FAKE_AGY_UNIQUE_CONV === "1"
@@ -138,14 +156,14 @@ const conv = conversation || defaultConv;
 const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
 const result = (r) => emit({ event: "result", result: { conversation_id: conv, status: "SUCCESS", response: "", duration_seconds: 1, num_turns: 1, ...r } });
 
-if (convsPath && scenario !== "transient") {
+if (convsPath && scenario !== "startup-error") {
   const m = loadConvs();
   const title = String(prompt || "").split(/\r?\n/)[0].slice(0, 60);
   m[conv.toLowerCase()] = { id: conv.toLowerCase(), size: "512.0 KB", modifiedAt: Date.now(), title };
   saveConvs(m);
 }
 
-emit({ event: "init", conversation_id: conv, init: { ...(get("--model") ? { model: get("--model") } : {}), cwd: process.cwd(), tools: [], permission_mode: settings?.toolPermission || "request-review" } });
+emit({ event: "init", conversation_id: conv, init: { ...(process.env.FAKE_AGY_REPORTED_MODEL || get("--model") ? { model: process.env.FAKE_AGY_REPORTED_MODEL || get("--model") } : {}), cwd: process.cwd(), tools: [], permission_mode: settings?.toolPermission || "request-review" } });
 
 if (scenario === "probe-ok") {
   emit({ event: "step_update", step_update: { conversation_id: conv, step_index: 1, state: "DONE", step_type: "tool", tool_info: { name: "run_command", output: "AGY_SANDBOX_OK\n" } } });
@@ -154,12 +172,22 @@ if (scenario === "probe-ok") {
 }
 
 const finish = () => {
-  if (scenario === "review") {
+  if (scenario === "structured-denied") {
+    result({ structured_output: { summary: "Completed.", findings: [] }, denied_actions: [{ action: "command", display_name: "Bash" }] });
+  } else if (scenario === "partial-error") {
+    emit({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "PARTIAL_TEXT" } });
+    result({ status: "ERROR", error: "connection closed" });
+    process.exit(1);
+  } else if (scenario === "whitespace-response") {
+    emit({ event: "step_update", step_update: { step_type: "agent_response", text_delta: " STREAMED_ANSWER\n" } });
+    result({ response: " \n\t", denied_actions: [{ action: "command", display_name: "Bash" }] });
+  } else if (scenario === "review") {
     result({ response: "{}", structured_output: { summary: "Small change.", verdict: "needs-changes", findings: [
       { severity: "minor", category: "style", file: "a.js", line: 3, title: "Inconsistent naming", detail: "Uses snake_case.", suggestion: "Use camelCase." },
       { severity: "critical", category: "correctness", file: "a.js", line: 1, title: "Wrong operator", detail: "Subtracts.", suggestion: "Add." },
     ] } });
-  } else if (scenario === "softdeny" && !conversation) {
+  } else if (["softdeny", "softdeny-cancel"].includes(scenario) && !conversation) {
+    if (scenario === "softdeny-cancel") writeFileSync(join(dirname(settingsPath), "cancel.request"), "cancelled");
     result({ response: "", denied_actions: [{ action: "command", display_name: "Bash" }] });
   } else if (scenario === "softdeny") {
     result({ response: "RESUMED_ANSWER" });
@@ -168,10 +196,13 @@ const finish = () => {
   } else if (scenario === "softdeny-fail") {
     process.stderr.write("resume failed\n");
     process.exit(1);
-  } else if (scenario === "transient" && count === 0) {
+  } else if (scenario === "startup-error") {
     process.stderr.write("error: backend returned an empty conversation id\n");
     emit({ event: "result", result: { conversation_id: "", status: "ERROR", response: "", error: "backend returned an empty conversation id" } });
     process.exit(1);
+  } else if (scenario === "startup-warning") {
+    process.stderr.write("backend returned an empty conversation id\n");
+    result({ response: "FAKE_ANSWER" });
   } else if (scenario === "timeout") {
     emit({ event: "step_update", step_update: { conversation_id: conv, step_index: 2, state: "ACTIVE", step_type: "agent_response", text_delta: "PARTIAL" } });
     result({ response: "PARTIAL", status: "SUCCESS" });
@@ -187,6 +218,20 @@ const finish = () => {
   process.exit(0);
 };
 
+if (scenario === "ignore-term") {
+  process.on("SIGTERM", () => record({ signal: "SIGTERM" }));
+  record({ ready: process.pid });
+}
+if (scenario === "stop-tree" || scenario === "pipe-holder") {
+  const detached = scenario === "pipe-holder";
+  const descendant = spawn(process.execPath, ["-e",
+    "process.on('SIGTERM', () => {}); console.log('READY'); setTimeout(() => {}, 20000);"],
+  { stdio: ["ignore", "pipe", "inherit"], detached, windowsHide: true });
+  descendant.stdout.once("data", () => {
+    record({ descendant: descendant.pid });
+    if (detached) finish();
+  });
+}
 if (scenario === "slow") setTimeout(finish, 1200);
-else if (scenario === "hang") setTimeout(finish, 30000);
-else finish();
+else if (["hang", "ignore-stdin", "ignore-term", "stop-tree"].includes(scenario)) setTimeout(finish, 30000);
+else if (scenario !== "pipe-holder") finish();
