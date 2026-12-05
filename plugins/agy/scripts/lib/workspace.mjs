@@ -39,30 +39,50 @@ function budgetOpts(deadline) {
   return { timeout: 30000, deadline };
 }
 
-/**
- * Snapshot of everything git reports as changed or untracked, with size and mtime, so
- * a later snapshot reveals edits made during a run. Returns null when it cannot be taken.
- */
+/** Record HEAD and the status, size and mtime of changed or untracked files. */
 export function snapshot(root, { timeout } = {}) {
-  const r = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], timeout ? { timeout } : undefined);
+  const opts = { timeout };
+  const r = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], opts);
   if (!r.ok) return null;
-  const map = {};
+  const head = git(root, ["rev-parse", "--verify", "-q", "HEAD"], opts);
+  if (!head.ok && (head.error || head.status !== 1)) return null;
+  const files = Object.create(null);
   for (const { code, path } of parsePorcelainZ(r.stdout)) {
     let sig = "missing";
     try { const st = lstatSync(join(root, path)); sig = `${st.size}:${Math.round(st.mtimeMs)}`; } catch {}
-    map[path] = `${code}|${sig}`;
+    files[path] = `${code}|${sig}`;
   }
-  return map;
+  return { head: head.ok ? head.stdout.trim() : null, files };
 }
 
-/** Paths whose status or content signature differs between two snapshots; null if unknown. */
-export function diffSnapshots(before, after) {
+/** Combine working tree changes with the net change between the two HEADs. */
+export function diffSnapshots(root, before, after, { timeout } = {}) {
   if (!before || !after) return null;
-  const changed = [];
-  for (const p of new Set([...Object.keys(before), ...Object.keys(after)])) {
-    if (before[p] !== after[p]) changed.push(p);
+  const files = new Set();
+  for (const path of new Set([...Object.keys(before.files), ...Object.keys(after.files)])) {
+    if (before.files[path] !== after.files[path]) files.add(path);
   }
-  return changed.sort();
+  let headMoved = null;
+  if (before.head !== after.head) {
+    const from = before.head;
+    const to = after.head;
+    const opts = { timeout };
+    const paths = from && to ? ["diff", "--name-only", "-z", from, to, "--"]
+      : ["ls-tree", "-r", "--name-only", "-z", to || from];
+    try {
+      for (const path of gitOrThrow(root, paths, opts).split("\0").filter(Boolean)) files.add(path);
+      let forward = Boolean(to);
+      if (from && to) {
+        const ancestor = git(root, ["merge-base", "--is-ancestor", from, to], opts);
+        if (ancestor.error || (!ancestor.ok && ancestor.status !== 1)) return null;
+        forward = ancestor.ok;
+      }
+      const newCommits = forward
+        ? Number(gitOrThrow(root, ["rev-list", "--count", from ? `${from}..${to}` : to], opts).trim()) : null;
+      headMoved = { from, to, newCommits };
+    } catch { return null; }
+  }
+  return { files: [...files].sort(), headMoved };
 }
 
 /**
@@ -144,7 +164,7 @@ export function collectReviewDiff(root, summary, { isSecret = () => false, deadl
     }
     return specs;
   };
-  const flags = ["--no-color", "--no-ext-diff", "--no-textconv"];
+  const flags = ["-M", "--no-color", "--no-ext-diff", "--no-textconv"];
   let diff = "";
   let truncated = false;
   const add = (text) => {
@@ -154,15 +174,21 @@ export function collectReviewDiff(root, summary, { isSecret = () => false, deadl
       truncated = true;
     } else diff += text;
   };
-  const chunks = (paths) => { const out = []; for (let i = 0; i < paths.length; i += 100) out.push(paths.slice(i, i + 100)); return out; };
+  const chunks = (entries) => {
+    const out = [];
+    for (let i = 0; i < entries.length; i += 50) {
+      out.push([...new Set(entries.slice(i, i + 50).flatMap(({ path, from }) => from ? [path, from] : [path]))]);
+    }
+    return out;
+  };
   if (summary.range) {
-    for (const c of chunks(keep.map((f) => f.path))) {
+    for (const c of chunks(keep)) {
       if (truncated) break;
       add(gitOrThrow(root, ["diff", ...flags, summary.range, "--", ...pathspecsFor(c)], budgetOpts(deadline)));
     }
     return { diff: diff.trim(), truncated, skipped, omittedSecrets };
   }
-  const tracked = keep.filter((f) => f.status !== "??").map((f) => f.path);
+  const tracked = keep.filter((f) => f.status !== "??");
   for (const c of chunks(tracked)) {
     if (truncated) break;
     const specs = pathspecsFor(c);

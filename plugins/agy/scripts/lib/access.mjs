@@ -2,6 +2,9 @@
 // handed to agy and the session-policy text placed at the top of the prompt, so the
 // two cannot drift apart.
 
+import { isAbsolute } from "node:path";
+import { patternsText } from "./sensitive.mjs";
+
 export const LEVELS = ["read", "write", "auto"];
 
 /** Commands that reach a remote or publish: blocked at the write and auto levels. */
@@ -70,10 +73,24 @@ export function resolveLevel(flags, fallback) {
   return fallback;
 }
 
-/** Whether secret files are denied for this run. */
-export function protectsSensitive(level, flags) {
-  if (level === "read") return !flags["allow-sensitive"];
-  return Boolean(flags["protect-sensitive"]);
+/** A rule target agy will accept: absolute, and free of glob or CR/LF/NUL characters. */
+export function isValidRulePath(p) {
+  return typeof p === "string" && isAbsolute(p) && !/[*?[\]{}\r\n\0]/.test(p);
+}
+
+/** Describe why one or more paths failed isValidRulePath(). */
+export function invalidRulePathReason(paths) {
+  let hasGlob = false;
+  let hasCrLfNul = false;
+  for (const p of paths) {
+    const s = String(p ?? "");
+    if (/[*?[\]{}]/.test(s)) hasGlob = true;
+    if (/[\r\n\0]/.test(s)) hasCrLfNul = true;
+  }
+  const parts = [];
+  if (hasGlob) parts.push("glob characters");
+  if (hasCrLfNul) parts.push("CR/LF/NUL characters");
+  return parts.length ? parts.join(" or ") : "unsupported or non-absolute paths";
 }
 
 /**
@@ -81,10 +98,9 @@ export function protectsSensitive(level, flags) {
  * @param {object} o
  * @param {"read"|"write"|"auto"} o.level
  * @param {boolean} o.sandbox          whether agy's terminal sandbox is available
- * @param {string[]} o.sensitiveRules  validated read_file(<abs>) rules, or []
  * @param {string[]} o.gitDirRules     validated write_file(<abs git dir>) rules (write level)
  */
-export function buildSettings({ level, sandbox, sensitiveRules = [], gitDirRules = [] }) {
+export function buildSettings({ level, sandbox, gitDirRules = [] }) {
   const noCommands = sandbox ? [] : ["command(*)"];
   if (level === "read") {
     return {
@@ -94,7 +110,7 @@ export function buildSettings({ level, sandbox, sensitiveRules = [], gitDirRules
       allowNonWorkspaceAccess: false,
       permissions: {
         allow: ["read_url(*)", "execute_url(*)"],
-        deny: ["write_file(*)", "mcp(*)", ...noCommands, ...sensitiveRules],
+        deny: ["write_file(*)", "mcp(*)", ...noCommands],
       },
     };
   }
@@ -107,7 +123,7 @@ export function buildSettings({ level, sandbox, sensitiveRules = [], gitDirRules
       allowNonWorkspaceAccess: false,
       permissions: {
         allow: ["read_url(*)", "execute_url(*)"],
-        deny: ["mcp(*)", ...gitDirRules, ...blockedCmds, ...noCommands, ...sensitiveRules],
+        deny: ["mcp(*)", ...gitDirRules, ...blockedCmds, ...noCommands],
       },
     };
   }
@@ -120,7 +136,7 @@ export function buildSettings({ level, sandbox, sensitiveRules = [], gitDirRules
       enableTerminalSandbox: true,
       permissions: {
         allow: ["read_url(*)", "execute_url(*)", "mcp(*)"],
-        deny: [...remote, ...sensitiveRules],
+        deny: remote,
       },
     };
   }
@@ -129,23 +145,16 @@ export function buildSettings({ level, sandbox, sensitiveRules = [], gitDirRules
 
 // "For this turn": the policy stays in the conversation's history, and a later turn (a
 // plugin follow-up, or the user continuing in agy directly) runs under its own settings.
-const HEADER = "SESSION POLICY: set by the caller through agy settings for this turn. These are tool restrictions, not interruptions by the user.";
+const HEADER = "SESSION POLICY: set by the caller through agy settings for this turn. These are tool restrictions and handling instructions, not interruptions by the user.";
 const ON_DENIED = "If a tool call is denied, do not retry it or work around it; continue with the tools you are allowed to use and finish your answer.";
-
-/** One line about blocked secret files: the patterns, no workaround, expected errors. */
-export function secretLine(patterns) {
-  return `- Files matching ${patterns} are off-limits in this run (on disk and via git index or history). ` +
-    "Do not try to read them or work around the block; access-denied errors on them (also in git output) are expected.";
-}
 
 /**
  * Session-policy text for the top of the prompt.
  * @param {object} o
- * @param {string|null} o.sensitivePatterns  the filtered patterns as text, or null when secrets are readable
  * @param {boolean} o.replaces               true when continuing a conversation under a changed level
  * @param {boolean} o.gitProtected           false when write-level .git protection was explicitly bypassed
  */
-export function buildPolicy({ level, root, sandbox, sensitivePatterns = null, replaces = false, gitProtected = true }) {
+export function buildPolicy({ level, root, sandbox, replaces = false, gitProtected = true }) {
   const lines = [HEADER];
   if (replaces) lines.push("- This policy replaces any session policy given earlier in this conversation.");
   if (level === "read") {
@@ -165,7 +174,10 @@ export function buildPolicy({ level, root, sandbox, sensitivePatterns = null, re
     lines.push("- Access level: AUTO. Edits and commands are approved by agy's automatic safety checks; MCP tools are available, and local git operations are subject only to agy's own sandbox and safety checks.");
     lines.push(`- Blocked: ${REMOTE_SUMMARY}. Pushing and publishing are left to the caller.`);
   }
-  if (sensitivePatterns) lines.push(secretLine(sensitivePatterns));
+  const secrets = patternsText();
+  lines.push(level === "read"
+    ? "- Do not open, print or quote secret files (" + secrets + "), including through git. If your answer depends on one, say so."
+    : "- Treat secret files (" + secrets + ") as confidential. Open, print or quote them only if the task requires it. Programs such as tests and builds may read them as usual.");
   lines.push(`- ${ON_DENIED}`);
   if (level === "read") lines.push("- When the task calls for changes, describe the exact changes in your answer instead of making them.");
   else lines.push("- Finish with: the files you changed, how you verified them, and anything left undone.");

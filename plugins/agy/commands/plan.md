@@ -1,6 +1,6 @@
 ---
 description: Get an independent plan from agy (Google Antigravity) for the current task, then compare it with yours
-argument-hint: "[--write|--auto] [--model <m>] [--effort <e>] [--resume [id]] [--background] [what to plan, if not obvious from the conversation]"
+argument-hint: "[--write|--auto] [--model <m>] [--effort <e>] [--resume [id]] [--detach] [--prompt <text>] [instruction]"
 allowed-tools: Bash(node:*), Write, Read, Glob, Grep
 ---
 
@@ -10,23 +10,19 @@ Raw arguments:
 
 $ARGUMENTS
 
-Write a problem brief. The value of a second plan comes from its independence, so the brief states the problem and never the answer:
+Without `--prompt`, write a plan brief from the current conversation. Use any instruction to decide the emphasis. State the goal and why, context and relevant paths, hard constraints and their reasons, soft preferences, acceptance criteria, and open decisions. Keep your own plan, preferred approach and rejected options out of the brief so agy forms an independent plan.
 
-- Goal: what the user wants to achieve and why.
-- Context: the relevant parts of the system, with file paths agy should read.
-- Constraints: hard requirements (with their reasons) and soft preferences (with the room they leave).
-- Requirements and acceptance criteria: how a finished solution is judged.
-- Open points the user has not decided.
-- Leave out your own plan, your preferred approach, rejected options and anything that hints at a solution.
-- Write the brief in the user's language; agy answers in the language of the brief.
+With `--resume`, write only the follow-up: what changed or what agy should do next. The value, when supplied, is a full UUID or a unique 6 to 8 digit hexadecimal short id from the conversation ledger. External conversations require their full UUID.
 
-Then:
+Steps:
 
 - Get a fresh input file path: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" new-input`
-- Write to that path: the leading `--flags` from the raw arguments (if any) on the first line, a blank line, then the brief.
-- Run it, with a Bash timeout of 600000 ms: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" plan --input "<path>"`
-- If `--background` was used and a job id was returned, show the started job id and stop here; compare the plans only after retrieving the finished result with `/agy:result <id>`.
-- Otherwise show agy's plan to the user as it is, attributed to agy.
+- If the raw arguments contain the `--prompt` option, write the raw arguments to the file exactly as given. The runtime checks options before `--prompt` and takes everything after it as the literal prompt. Preserve the prompt's wording and line breaks.
+- Otherwise, keep the leading options and their values exactly as given. Treat the following text as instructions to Claude. Write the options, then `--prompt` on its own line, then the prompt you construct in the user's language.
+- Run `node "${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs" plan --input "<path>"`:
+  - without `--detach`, as a Bash background task (`run_in_background`) with no timeout; Claude Code reports when it ends, then read its output;
+  - with `--detach`, in the foreground: it returns a job id at once. Show the job id and stop here; compare the plans only after retrieving the finished result with `/agy:result <id>`.
+- For an attached run, show agy's plan to the user as it is, attributed to agy.
 - If you have a plan of your own, compare the two after it: where they agree, where they differ and why, and what each one misses. Recommend, but leave the decision to the user.
 
-Never add `--write`, `--auto` or `--allow-unprotected-git` yourself; only the user chooses them.
+Never add `--write`, `--auto` or `--allow-unprotected-git` yourself. Only the user chooses them.

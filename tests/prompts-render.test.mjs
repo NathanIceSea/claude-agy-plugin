@@ -51,12 +51,21 @@ test("structuredFrom: structured_output, then JSON (fenced or not) in the respon
 
 test("footer lines", () => {
   const f = renderFooter({ modelEffort: "model m · effort high", level: "read", conversationId: "c", jobId: "j", denied: [{ action: "command", display_name: "Bash" }],
-    changes: ["a.js"], continued: true, timedOut: true, status: "SUCCESS", notes: ["n1"] });
+    changes: { files: ["a.js"], headMoved: null }, continued: true, timedOut: true, status: "SUCCESS", notes: ["n1"] });
   assert.match(f, /^\[agy\] model m · effort high · level read · conversation c · job j/);
   assert.match(f, /blocked by policy: Bash/);
   assert.match(f, /\(UNEXPECTED for a read-only run\): a\.js/);
   assert.match(f, /time limit/);
   assert.match(f, /resumed the conversation once/);
   assert.match(f, /\[agy\] n1/);
-  assert.doesNotMatch(renderFooter({ level: "write", changes: ["a.js"] }), /UNEXPECTED/);
+  assert.doesNotMatch(renderFooter({ level: "write", changes: { files: ["a.js"], headMoved: null } }), /UNEXPECTED/);
+});
+
+test("HEAD movement and changed paths are flagged for read jobs", () => {
+  const changes = { files: ["file.txt"], headMoved: { from: "abcdef123456", to: "0123456789ab", newCommits: 2 } };
+  const text = renderFooter({ level: "read", changes });
+  assert.match(text, /HEAD moved during the run: abcdef12 → 01234567 \(2 new commits\) \(UNEXPECTED/);
+  assert.match(text, /files changed during the run \(UNEXPECTED[^\n]+file\.txt/);
+  changes.headMoved.newCommits = null;
+  assert.doesNotMatch(renderFooter({ level: "write", changes }), /new commits|UNEXPECTED/);
 });

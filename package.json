@@ -1,6 +1,6 @@
 {
-  "name": "claude-agy-plugin",
-  "version": "3.0.0",
+  "name": "cc-agy",
+  "version": "4.0.0",
   "private": true,
   "description": "Claude Code plugin that drives the Google Antigravity CLI (agy) as a second model.",
   "type": "module",

@@ -182,7 +182,7 @@ export function reconcile(root, job, now = Date.now()) {
   if (job.status === "running") {
     const updated = updateJob(root, job.id, (cur) => {
       if (!isStaleRunning(root, cur, now)) return null;
-      return { status: "failed", endedAt: new Date(now).toISOString(), summary: "the process running this job exited unexpectedly" };
+      return { status: "failed", endedAt: new Date(now).toISOString(), summary: "the process running this job ended without recording a result (stopped with its Claude Code task, or crashed)" };
     }, { from: ["running"] });
     return updated || readJob(root, job.id);
   }

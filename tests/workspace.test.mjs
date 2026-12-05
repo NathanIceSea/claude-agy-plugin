@@ -2,8 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { IS_WIN, POSIX_FALLBACK_PATH, canonicalPath, envWithSanitizedPath, findGit, findInstallShell, findTaskkill, git, inspectGitPaths, isFullyAbsolute, parseGitLine, sanitizedPath, workspaceRoot } from "../plugins/agy/scripts/lib/paths.mjs";
-import { makePathMatcher, scanSensitive } from "../plugins/agy/scripts/lib/sensitive.mjs";
+import { IS_WIN, POSIX_FALLBACK_PATH, canonicalPath, envWithSanitizedPath, findGit, findInstallShell, findTaskkill, git, gitChildEnv, inspectGitPaths, isFullyAbsolute, parseGitLine, sanitizedPath, workspaceRoot } from "../plugins/agy/scripts/lib/paths.mjs";
+import { isSecretPath } from "../plugins/agy/scripts/lib/sensitive.mjs";
 import { changeSummary, collectReviewDiff, diffSnapshots, parsePorcelainZ, snapshot } from "../plugins/agy/scripts/lib/workspace.mjs";
 import { gitSync, makeRepo, tempDir, writeFiles } from "./helpers.mjs";
 
@@ -30,9 +30,9 @@ test("snapshots reveal files changed in between without modifying the git index"
 
   writeFileSync(join(repo, "a.js"), "2\n");
   writeFileSync(join(repo, "new.txt"), "n\n");
-  assert.deepEqual(diffSnapshots(before, snapshot(repo)), ["a.js", "new.txt"]);
-  assert.deepEqual(diffSnapshots(snapshot(repo), snapshot(repo)), []);
-  assert.equal(diffSnapshots(null, {}), null, "no comparison outside git");
+  assert.deepEqual(diffSnapshots(repo, before, snapshot(repo)).files, ["a.js", "new.txt"]);
+  assert.deepEqual(diffSnapshots(repo, snapshot(repo), snapshot(repo)).files, []);
+  assert.equal(diffSnapshots(repo, null, {}), null, "no comparison outside git");
 });
 
 test("working-tree review diff: tracked + untracked, staged-then-reverted, secrets (tracked & untracked) and symlinks skipped", () => {
@@ -67,7 +67,7 @@ test("working-tree review diff: tracked + untracked, staged-then-reverted, secre
 
   const indexBefore = readFileSync(join(repo, ".git", "index"));
   const summary = changeSummary(repo);
-  const r = collectReviewDiff(repo, summary, { isSecret: makePathMatcher() });
+  const r = collectReviewDiff(repo, summary, { isSecret: isSecretPath });
 
   assert.ok(readFileSync(join(repo, ".git", "index")).equals(indexBefore), "git index bytes untouched");
   assert.match(r.diff, /\+export const add = \(a, b\) => a \+ b;/);
@@ -90,7 +90,7 @@ test("branch review diff with --base skips secrets in committed diff too", () =>
   gitSync(repo, "commit", "-qam", "change");
   writeFileSync(join(repo, "a.js"), "3\n"); // uncommitted: not part of a branch review
   const summary = changeSummary(repo, { base: main });
-  const r = collectReviewDiff(repo, summary, { isSecret: makePathMatcher() });
+  const r = collectReviewDiff(repo, summary, { isSecret: isSecretPath });
   assert.match(r.diff, /\+2/);
   assert.doesNotMatch(r.diff, /\+3/);
   assert.doesNotMatch(r.diff, /PRIVATE_KEY|OLD_KEY/);
@@ -109,7 +109,7 @@ test("collectReviewDiff uses literal pathspecs so bracketed names do not pull in
   const repo = makeRepo({ "token[1].txt": "old-public\n", "token1.txt": "old-secret\n" });
   writeFiles(repo, { "token[1].txt": "new-public\n", "token1.txt": "LEAKED_SIBLING_SECRET\n" });
   const summary = changeSummary(repo);
-  const r = collectReviewDiff(repo, summary, { isSecret: makePathMatcher({ add: ["token1.txt"] }) });
+  const r = collectReviewDiff(repo, summary, { isSecret: (path) => path === "token1.txt" });
   assert.match(r.diff, /\+new-public/);
   assert.doesNotMatch(r.diff, /LEAKED_SIBLING_SECRET/);
   assert.equal(r.omittedSecrets, 1);
@@ -122,7 +122,7 @@ test("collectReviewDiff omits renames whose source is a secret path and stops im
   const summary = changeSummary(repo);
   const renameEntry = summary.files.find((f) => f.path === "public.txt");
   assert.equal(renameEntry.from, ".env");
-  const r = collectReviewDiff(repo, summary, { isSecret: makePathMatcher() });
+  const r = collectReviewDiff(repo, summary, { isSecret: isSecretPath });
   assert.match(r.diff, /\+2/);
   assert.doesNotMatch(r.diff, /RENAMED_SECRET_VALUE|public\.txt/);
   assert.equal(r.omittedSecrets, 1);
@@ -144,20 +144,20 @@ test("branch review with --base preserves rename source and omits renamed secret
   assert.ok(renamed, "renamed destination present in summary");
   assert.match(renamed.status, /^R/);
   assert.equal(renamed.from, ".env");
-  const r = collectReviewDiff(repo, summary, { isSecret: makePathMatcher() });
+  const r = collectReviewDiff(repo, summary, { isSecret: isSecretPath });
   assert.match(r.diff, /\+2/);
   assert.doesNotMatch(r.diff, /BRANCH_RENAMED_SECRET|public\.txt/);
   assert.equal(r.omittedSecrets, 1);
 });
 
 test("inspectGitPaths covers linked worktrees, alternate GIT_INDEX_FILE, and non-git directories", () => {
-  const nonGit = tempDir("agy-cc-nongit-");
+  const nonGit = tempDir("cc-agy-nongit-");
   const ng = inspectGitPaths(nonGit);
   assert.equal(ng.isRepo, false);
   assert.equal(ng.error, null);
 
   const repo = makeRepo({ "a.js": "1\n" });
-  const wt = join(tempDir("agy-cc-wt-"), "linked");
+  const wt = join(tempDir("cc-agy-wt-"), "linked");
   gitSync(repo, "worktree", "add", "-q", "-b", "wt-branch", wt);
   const dirs = inspectGitPaths(wt).paths;
   assert.ok(dirs.includes(resolve(wt, ".git")));
@@ -211,7 +211,7 @@ test("collectReviewDiff does not pull omitted nested secrets back in when a file
 
   // Staged working-tree review path:
   const stagedSummary = changeSummary(repo);
-  const stagedDiff = collectReviewDiff(repo, stagedSummary, { isSecret: makePathMatcher() });
+  const stagedDiff = collectReviewDiff(repo, stagedSummary, { isSecret: isSecretPath });
   assert.equal(stagedDiff.omittedSecrets, 1);
   assert.match(stagedDiff.diff, /-old-folder-file/);
   assert.doesNotMatch(stagedDiff.diff, /FOLDER_ENV_SECRET|folder\/\.env/);
@@ -219,7 +219,7 @@ test("collectReviewDiff does not pull omitted nested secrets back in when a file
   // Committed --base review path:
   gitSync(repo, "commit", "-qm", "replace folder file with directory containing .env");
   const baseSummary = changeSummary(repo, { base: main });
-  const baseDiff = collectReviewDiff(repo, baseSummary, { isSecret: makePathMatcher() });
+  const baseDiff = collectReviewDiff(repo, baseSummary, { isSecret: isSecretPath });
   assert.equal(baseDiff.omittedSecrets, 1);
   assert.match(baseDiff.diff, /-old-folder-file/);
   assert.doesNotMatch(baseDiff.diff, /FOLDER_ENV_SECRET|folder\/\.env/);
@@ -247,7 +247,7 @@ test("collectReviewDiff isolates git subprocesses from inherited GIT_*_PATHSPECS
   // must be stripped so diffs stay non-empty and never pull in omitted secrets.
   const stagedSummary = changeSummary(repo);
   for (const key of ["GIT_ICASE_PATHSPECS", "GIT_LITERAL_PATHSPECS"]) {
-    const r = withEnv(key, "1", () => collectReviewDiff(repo, stagedSummary, { isSecret: makePathMatcher() }));
+    const r = withEnv(key, "1", () => collectReviewDiff(repo, stagedSummary, { isSecret: isSecretPath }));
     assert.equal(r.omittedSecrets, 1, `${key} staged omittedSecrets`);
     assert.match(r.diff, /-old-folder-file/, `${key} staged diff includes Folder deletion`);
     assert.match(r.diff, /\+2/, `${key} staged diff includes ok.txt edit`);
@@ -257,7 +257,7 @@ test("collectReviewDiff isolates git subprocesses from inherited GIT_*_PATHSPECS
   gitSync(repo, "commit", "-qm", "replace Folder with folder/.env");
   const baseSummary = changeSummary(repo, { base: main });
   for (const key of ["GIT_ICASE_PATHSPECS", "GIT_LITERAL_PATHSPECS"]) {
-    const r = withEnv(key, "1", () => collectReviewDiff(repo, baseSummary, { isSecret: makePathMatcher() }));
+    const r = withEnv(key, "1", () => collectReviewDiff(repo, baseSummary, { isSecret: isSecretPath }));
     assert.equal(r.omittedSecrets, 1, `${key} base omittedSecrets`);
     assert.match(r.diff, /-old-folder-file/, `${key} base diff includes Folder deletion`);
     assert.match(r.diff, /\+2/, `${key} base diff includes ok.txt edit`);
@@ -265,8 +265,27 @@ test("collectReviewDiff isolates git subprocesses from inherited GIT_*_PATHSPECS
   }
 });
 
+test("git runs with LC_ALL=C, so its messages can be matched whatever the user's locale", () => {
+  const env = gitChildEnv({ LANG: "de_DE.UTF-8", LANGUAGE: "de", LC_ALL: "de_DE.UTF-8", LC_MESSAGES: "de_DE.UTF-8", GIT_LITERAL_PATHSPECS: "1", HOME: "/h" });
+  assert.equal(env.LC_ALL, "C");
+  assert.equal(env.LANGUAGE, undefined);
+  assert.equal(env.GIT_LITERAL_PATHSPECS, undefined);
+  assert.equal(env.HOME, "/h");
+  // A non-git directory under a non-English locale is still recognized as one.
+  const nonGit = tempDir("cc-agy-nongit-");
+  const prev = { LANG: process.env.LANG, LANGUAGE: process.env.LANGUAGE };
+  process.env.LANG = "de_DE.UTF-8";
+  process.env.LANGUAGE = "de";
+  try {
+    assert.equal(workspaceRoot(nonGit), canonicalPath(nonGit));
+    assert.deepEqual(inspectGitPaths(nonGit), { isRepo: false, paths: [], error: null });
+  } finally {
+    for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
 test("workspaceRoot and inspectGitPaths report timeouts instead of silently treating a repo subdir as non-git", () => {
-  const nonGit = tempDir("agy-cc-nongit-");
+  const nonGit = tempDir("cc-agy-nongit-");
   assert.equal(workspaceRoot(nonGit), resolve(nonGit));
 
   const repo = makeRepo({ "a.js": "1\n" });
@@ -290,7 +309,7 @@ test("git() resolves executable from trusted absolute PATH entries only and neve
   const realGit = findGit();
   assert.ok(realGit, "git is found on current PATH");
   const gitBinDir = dirname(realGit);
-  const nonGit = tempDir("agy-cc-nogit-path-");
+  const nonGit = tempDir("cc-agy-nogit-path-");
   const prevPath = process.env.PATH;
   try {
     process.env.PATH = ".";
@@ -369,8 +388,8 @@ test("sanitizedPath and envWithSanitizedPath enforce platform PATH rules and nev
   assert.equal(envWithSanitizedPath({ Path: ".;bin" }, { win: true }), null, "returns null when no safe Windows PATH exists");
 });
 
-test("canonicalPath, workspaceRoot and scanSensitive normalize Windows drive, directory and index-vs-disk filename casing", () => {
-  const base = tempDir("agy-cc-case-");
+test("canonicalPath and workspaceRoot normalize Windows drive and directory casing", () => {
+  const base = tempDir("cc-agy-case-");
   const realDir = join(base, "MixedCaseSub");
   mkdirSync(realDir, { recursive: true });
   writeFileSync(join(realDir, ".env"), "S=1\n");
@@ -384,15 +403,41 @@ test("canonicalPath, workspaceRoot and scanSensitive normalize Windows drive, di
   assert.ok(expected.endsWith("MixedCaseSub"), "real on-disk directory casing is preserved");
   assert.equal(workspaceRoot(mangled), expected, "non-git workspaceRoot canonicalizes casing");
   assert.equal(canonicalPath(join(mangled, "future.index")), join(expected, "future.index"), "nonexistent leaf inherits canonical ancestor");
-  const scan = scanSensitive(mangled);
-  assert.deepEqual(scan.files, [join(expected, ".env")], "sensitive scan rules use canonical on-disk path");
+});
 
-  // Case-only rename on disk while git index retains original lowercase entry: rule must use real on-disk casing.
-  const repo = makeRepo({ ".env.local": "S=2\n", "secrets/key.txt": "K=1\n" });
-  renameSync(join(repo, ".env.local"), join(repo, ".ENV.LOCAL"));
-  renameSync(join(repo, "secrets"), join(repo, "SECRETS"));
-  const repoCanon = canonicalPath(repo);
-  const gitScan = scanSensitive(repo);
-  assert.ok(gitScan.files.includes(join(repoCanon, ".ENV.LOCAL")), `expected on-disk .ENV.LOCAL in ${gitScan.files}`);
-  assert.ok(gitScan.dirs.includes(join(repoCanon, "SECRETS")), `expected on-disk SECRETS in ${gitScan.dirs}`);
+test("HEAD records initial commits, forward commits and resets alongside working tree changes", () => {
+  const repo = makeRepo({ "first.txt": "one\n" }, { commit: false });
+  const unborn = snapshot(repo);
+  assert.equal(unborn.head, null);
+  gitSync(repo, "add", "-A");
+  gitSync(repo, "commit", "-qm", "first commit");
+  const first = snapshot(repo);
+  const initial = diffSnapshots(repo, unborn, first);
+  assert.deepEqual(initial.files, ["first.txt"]);
+  assert.deepEqual(initial.headMoved, { from: null, to: first.head, newCommits: 1 });
+
+  writeFiles(repo, { "first.txt": "two\n", "second.txt": "new\n" });
+  gitSync(repo, "add", "-A");
+  gitSync(repo, "commit", "-qm", "second commit");
+  writeFiles(repo, { "working.txt": "uncommitted\n" });
+  const second = snapshot(repo);
+  const forward = diffSnapshots(repo, first, second);
+  assert.deepEqual(forward.files, ["first.txt", "second.txt", "working.txt"]);
+  assert.deepEqual(forward.headMoved, { from: first.head, to: second.head, newCommits: 1 });
+
+  gitSync(repo, "reset", "--hard", first.head);
+  const reset = diffSnapshots(repo, second, snapshot(repo));
+  assert.deepEqual(reset.files, ["first.txt", "second.txt"]);
+  assert.deepEqual(reset.headMoved, { from: second.head, to: first.head, newCommits: null });
+});
+
+test("bounded review diff includes both sides of non-secret renames", () => {
+  const repo = makeRepo({ "source.txt": "file content\n" });
+  const base = snapshot(repo).head;
+  gitSync(repo, "mv", "source.txt", "renamed.txt");
+  const staged = collectReviewDiff(repo, changeSummary(repo));
+  assert.match(staged.diff, /rename from source\.txt\nrename to renamed\.txt/);
+  gitSync(repo, "commit", "-qm", "rename");
+  const committed = collectReviewDiff(repo, changeSummary(repo, { base }));
+  assert.match(committed.diff, /rename from source\.txt\nrename to renamed\.txt/);
 });

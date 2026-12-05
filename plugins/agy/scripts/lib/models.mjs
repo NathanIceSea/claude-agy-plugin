@@ -1,10 +1,11 @@
-// Models: parse `agy models`, cache the list, and resolve aliases / labels / slugs into
+// Models: parse `agy models`, cache the list, and resolve aliases and slugs into
 // what `--model` and `--effort` should receive. Nothing here hardcodes a model name;
 // the lineup changes often and differs per account.
 import { join } from "node:path";
 import { dataDir, ensureDir, readJson, writeJson } from "./paths.mjs";
 
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const SLUG_RE = /^[a-z0-9][a-z0-9.]*(?:-[a-z0-9.]+)*$/;
 const TIER_RE = /-(low|medium|high|xhigh|max)$/;
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -29,9 +30,9 @@ export function parseModels(text) {
   for (const raw of String(text ?? "").split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
-    const m = /^(\S+)\s+(.+)$/.exec(line);
+    const m = /^(\S+)\t+(.+)$/.exec(line);
     // Slugs are lowercase words joined by hyphens ("gemini-4-hydrogen-high").
-    if (!m || !/^[a-z0-9][a-z0-9.]*(?:-[a-z0-9.]+)+$/.test(m[1])) continue;
+    if (!m || !SLUG_RE.test(m[1]) || !m[2].trim()) continue;
     out.push({ slug: m[1], label: m[2].trim() });
   }
   return out;
@@ -49,15 +50,39 @@ export function tierOf(slug) {
 
 const LABEL_TIER_RE = /\((low|medium|high|xhigh|max)\)\s*$/i;
 
+/** Map an agy display label to its cached slug. */
+export function modelSlug(name, models = []) {
+  if (typeof name !== "string" || !name) return null;
+  if (SLUG_RE.test(name)) return name;
+  return models.find((m) => m.label?.toLowerCase() === name.toLowerCase())?.slug || null;
+}
+
 /**
- * "model … · effort …" for a run. `model` is the slug passed to agy (or reported by it);
- * without one agy uses its current model, named when agy's settings record it. A tiered
- * slug or label ("…-high", "… (High)") fixes the effort when --effort is not given.
+ * Prefer a reported slug, then the slug passed to agy, then a reported label, then agy's
+ * current model. Use the cache to name a reported or current model by slug when known.
+ * Display a tier only once and report a requested effort mismatch in the info lines.
+ *   modelSource: "option" | "plugin" | "agy"; effortSource: "option" | "plugin"
  */
-export function modelEffortLabel({ model = null, effort = null, agyModel = null } = {}) {
-  const name = model || (agyModel ? `agy's current model (${agyModel})` : "agy's current model");
-  const tier = model ? tierOf(model) : LABEL_TIER_RE.exec(agyModel || "")?.[1]?.toLowerCase() || null;
-  return `model ${name} · effort ${effort || tier || "default"}`;
+export function modelEffortLabel({ model = null, effort = null, requestedEffort = effort,
+  agyModel = null, models = [], reported = null, modelSource = model ? "option" : "agy", effortSource = "option" } = {}, notes = null) {
+  const reportedSlug = modelSlug(reported, models);
+  const slug = reportedSlug || model || (reported ? null : modelSlug(agyModel, models));
+  const recorded = slug ? null : reported || agyModel;
+  const mark = { plugin: " (plugin default)", agy: " (agy's current model)" }[modelSource] || "";
+  const name = slug ? slug + mark
+    : recorded ? (modelSource === "agy" ? `agy's current model (${recorded})` : recorded + mark)
+    : "agy's current model";
+  const tier = slug ? tierOf(slug) : LABEL_TIER_RE.exec(recorded || "")?.[1]?.toLowerCase() || null;
+  if (tier) {
+    if (requestedEffort && requestedEffort !== tier) {
+      const source = reportedSlug || (!model && reported) ? "agy reports" : "the model name carries";
+      notes?.push(`effort ${requestedEffort} was requested, but ${source} the ${tier} tier`);
+    }
+    return `model ${name}`;
+  }
+  const usedEffort = effort || requestedEffort || (model && tierOf(model));
+  const effortMark = effortSource === "plugin" && (effort || requestedEffort) ? " (plugin default)" : "";
+  return `model ${name} · effort ${usedEffort || "default"}${effortMark}`;
 }
 
 /** Numeric version tuple found in a slug ("gemini-3.8-flash" -> [3, 8]). */
@@ -77,7 +102,7 @@ function compareVersions(a, b) {
 const TIER_PREFERENCE = ["medium", "high", "low", "xhigh", "max", null];
 
 /**
- * Resolve user input into { model, effort, label, source }.
+ * Resolve user input into { model, effort, source }.
  *   model: value for --model (null = let agy use its default)
  *   effort: value for --effort (null = none)
  *   source: "default" | "exact" | "alias" | "passthrough"
@@ -85,24 +110,28 @@ const TIER_PREFERENCE = ["medium", "high", "low", "xhigh", "max", null];
 export function resolveModel(input, models = [], effort = null) {
   const eff = effort ? String(effort).toLowerCase() : null;
   if (eff && !EFFORTS.includes(eff)) throw new Error(`Unknown --effort "${effort}". Use one of: ${EFFORTS.join(", ")}.`);
-  if (!input || !String(input).trim()) return { model: null, effort: eff, label: null, source: "default" };
+  if (input == null || input === "") return { model: null, effort: eff, source: "default" };
   const raw = String(input).trim();
-  const low = raw.toLowerCase();
+  if (!SLUG_RE.test(raw)) {
+    const suggestion = modelSlug(raw, models);
+    throw new Error(`${JSON.stringify(raw)} is not a model slug or family alias. ` +
+      (suggestion ? `Use ${suggestion}. ` : "") + "See /agy:models for slugs.");
+  }
 
-  const exact = models.find((m) => m.slug.toLowerCase() === low || m.label.toLowerCase() === low);
+  const exact = models.find((m) => m.slug === raw);
   if (exact) {
     // A tiered slug already fixes the effort. With an explicit --effort, switch to the
     // sibling with that tier, or to the family slug plus --effort.
     if (eff && tierOf(exact.slug)) {
       const fam = familyOf(exact.slug);
       const sibling = models.find((m) => familyOf(m.slug) === fam && tierOf(m.slug) === eff);
-      if (sibling) return { model: sibling.slug, effort: null, label: sibling.label, source: "exact" };
-      return { model: fam, effort: eff, label: `${fam} (${eff})`, source: "exact" };
+      if (sibling) return { model: sibling.slug, effort: null, source: "exact" };
+      return { model: fam, effort: eff, source: "exact" };
     }
-    return { model: exact.slug, effort: eff, label: exact.label, source: "exact" };
+    return { model: exact.slug, effort: eff, source: "exact" };
   }
 
-  const re = ALIASES[low];
+  const re = Object.hasOwn(ALIASES, raw) ? ALIASES[raw] : null;
   if (re) {
     const hits = models.filter((m) => re.test(m.slug));
     if (!hits.length) {
@@ -115,18 +144,18 @@ export function resolveModel(input, models = [], effort = null) {
     const members = hits.filter((m) => familyOf(m.slug) === fam);
     if (eff) {
       const tiered = members.find((m) => tierOf(m.slug) === eff);
-      if (tiered) return { model: tiered.slug, effort: null, label: tiered.label, source: "alias" };
-      return { model: fam, effort: eff, label: `${fam} (${eff})`, source: "alias" };
+      if (tiered) return { model: tiered.slug, effort: null, source: "alias" };
+      return { model: fam, effort: eff, source: "alias" };
     }
     for (const t of TIER_PREFERENCE) {
       const m = members.find((x) => tierOf(x.slug) === t);
-      if (m) return { model: m.slug, effort: null, label: m.label, source: "alias" };
+      if (m) return { model: m.slug, effort: null, source: "alias" };
     }
-    return { model: members[0].slug, effort: null, label: members[0].label, source: "alias" };
+    return { model: members[0].slug, effort: null, source: "alias" };
   }
 
   // Unknown here; agy validates it and lists the available models on failure.
-  return { model: raw, effort: eff, label: raw, source: "passthrough" };
+  return { model: raw, effort: eff, source: "passthrough" };
 }
 
 /** Which alias (if any) names a slug, for display in /agy:models. */
@@ -167,11 +196,11 @@ export function cacheIsFresh(entry, fingerprint, now = Date.now()) {
 
 /**
  * Whether resolving needs the model list: aliases always do, and so does any explicit
- * model combined with --effort (to pick the right tier). A bare slug or label passes
+ * model combined with --effort (to pick the right tier). A bare slug passes
  * straight through; agy validates it.
  */
 export function needsModelList(input, effort = null) {
   if (!input) return false;
-  const low = String(input).trim().toLowerCase();
-  return Object.prototype.hasOwnProperty.call(ALIASES, low) || Boolean(effort);
+  const slug = String(input).trim();
+  return SLUG_RE.test(slug) && (Object.hasOwn(ALIASES, slug) || Boolean(effort));
 }

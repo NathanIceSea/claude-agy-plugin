@@ -3,7 +3,7 @@ name: agy
 description: Use Google Antigravity (the agy CLI) as a second model from Claude Code: independent plans, reviews, research, delegated edits and session handoff through the /agy:* commands. TRIGGER when the user asks to consult agy, Antigravity or Gemini, wants a second model's plan, review or opinion, or wants to hand work over to agy. Do not use it on your own initiative for tasks the user did not ask to send to agy.
 ---
 
-# agy-cc: a second model in Claude Code
+# cc-agy: a second model in Claude Code
 
 agy is Google's Antigravity CLI. This plugin runs it headlessly in the workspace root and returns its answer. It is a second opinion from another model, not ground truth: attribute its output to agy and apply your own judgment.
 
@@ -17,23 +17,32 @@ agy is Google's Antigravity CLI. This plugin runs it headlessly in the workspace
 | `/agy:review` | review of uncommitted work, or `--base <ref>` | read | read only |
 | `/agy:adversarial-review` | challenging the design and assumptions | read | read only |
 | `/agy:rescue` | delegating an edit to agy | write | read, write, auto |
-| `/agy:transfer` | continuing the current work in an agy conversation (background by default) | read (first turn) | read only, then user's own settings |
-| `/agy:status` `/agy:result` `/agy:cancel` | jobs (`--background` runs) | - | - |
+| `/agy:transfer` | continuing the current work in an agy conversation | read (first turn) | read only, then user's own settings |
+| `/agy:status` `/agy:result` `/agy:cancel` | detached jobs (`--detach`) | - | - |
 | `/agy:conversations` `/agy:cleanup` | inspect, release or delete plugin-created agy conversations | - | - |
 | `/agy:models` `/agy:model` | the account's models; the default model | - | - |
 | `/agy:setup` `/agy:install` `/agy:update` | health check, install, update | - | - |
 
+The run commands (ask through transfer) run as Claude Code background tasks (`run_in_background`) with no time limit: you keep working while agy works, and Claude Code reports when it ends. With `--detach` a run is a detached job outside Claude Code's task management instead; the command returns its id at once, and status, result and cancel handle it. The other commands return quickly and run in the foreground.
+
+## Writing prompts
+
+All run commands accept `--prompt` as the final option. When the user supplies it, write the raw arguments to the input file without changes. The runtime takes everything after `--prompt` as the prompt and preserves line breaks. Otherwise treat the text after the leading options as instructions to Claude. Preserve the options and values and add `--prompt` followed by a self-contained prompt in the user's language. A review with no focus needs only its options. Ask, research and rescue ask the user what to do if they supplied neither an instruction nor a literal prompt. Plan and transfer can write a brief from the Claude Code conversation.
+
+With `--resume`, write only the follow-up. Its optional value is a full UUID or a unique 6 to 8 digit hexadecimal short id from the conversation ledger. External conversations require a full UUID. A bare `--resume` uses the latest eligible conversation in the current Claude Code session, or in the workspace when the session is unknown. Handoff starts a new conversation.
+
 ## Access levels
 
-Every run is confined by per-run agy settings passed via `--settings` (not written to agy's global config), and the same rules are stated to agy at the top of its prompt.
+The access level determines where agy may make changes. The workspace is the directory it runs in. Per-job agy settings enforce tool restrictions and the session policy describes them.
 
-- **read**: no file writes; commands run in a sandbox with the workspace mounted read-only; web search, web pages and the browser are allowed; MCP is off; secret files (`.env`, keys, certificates, `secrets/`, `credentials/`) are blocked on disk (contents already staged in the git index or committed to git history remain readable via git objects, a known drawback defended only by the session policy).
-- **write**: edits inside the workspace; commands run in the sandbox; local git state and history commands (including `git add`) plus push/publishing commands are blocked, and writing to `.git` (including real git dirs in linked worktrees and any alternate `GIT_INDEX_FILE`) is blocked; if `.git` write protection cannot be established (e.g. path contains `[` / `]` or git metadata lookup fails), any command running at the write level stops and warns; ask the user before continuing, and if they agree, create a fresh input file with `new-input` holding `--allow-unprotected-git` (write level only) plus the original arguments/brief and re-run; MCP is off; secret files are readable unless `--protect-sensitive` is passed.
-- **auto**: agy's own automatic approvals; MCP is allowed, local git operations (including `git fetch` / `git pull`) are left to agy's own sandbox and safety checks, while push and publishing commands (`git push`, `gh`, package publish) remain blocked; secret files are readable unless `--protect-sensitive` is passed, and even then a command agy lets run outside its sandbox can still read them. It can write outside the workspace.
+- **read:** file writes are disabled. Commands run in a sandbox with the workspace mounted read-only. Web search, web pages and the browser are available. MCP is off.
+- **write:** edits stay in the workspace. Commands run in the sandbox. Local git state and history commands, push and publishing commands, and writes to git metadata are blocked. MCP is off. If git metadata cannot be protected, the job stops. Ask the user before proceeding and, if they agree, put `--allow-unprotected-git` before the original options and prompt in a fresh input file.
+- **auto:** agy's automatic approvals govern edits, commands and local git activities. MCP is available and agy may write outside the workspace. The plugin denies direct push and publishing commands.
+- **Without a sandbox:** read and write jobs run with terminal commands disabled. Auto requires sandbox support.
 
-agy documents that sandboxed commands can write the workspace, but the agy CLI currently mounts it read-only for them on Linux headless runs (agy issue #1305) and on Windows. At the write and auto levels, agy's file edits still land, while steps that write through a command (installs, builds, formatters, tests that write caches) can come back as left undone. Offer to run those steps yourself instead of raising the level.
+The session policy asks read jobs to avoid opening, printing or quoting secret files and to say when a file is needed to answer. At write and auto levels it asks agy to consult secret files only when the task requires them. Tests and builds can read them as usual. The policy lists the filename patterns and exceptions. Review material generated by the plugin omits secret files and reports their count.
 
-Only the user raises the level or confirms `--allow-unprotected-git`. Never add `--write`, `--auto` or `--allow-unprotected-git` on your own, and never retry a read run at a higher level to get past a block; tell the user instead.
+Only the user chooses `--write`, `--auto` and `--allow-unprotected-git`.
 
 ## Writing a plan brief
 
@@ -41,8 +50,8 @@ A second plan is useful because it is independent. State the problem, never the 
 
 ## Reading the output
 
-The output starts with an `[agy] starting …` line naming the command, model, effort and level, and ends with `[agy]` lines: the model and effort (without `--model`, `agy's current model`, the one selected in agy's own CLI, named when agy's settings record it), the level, the conversation and job ids, any tool calls blocked by policy, and workspace change checks (listed when a git snapshot detects edits, or explicitly noted as unavailable outside git / if git fails). Files changed during a read run are unexpected; point them out. For long work use `--background` (`/agy:transfer` runs in the background by default; `--foreground` waits), then `/agy:status <id>` and `/agy:result <id>`. Follow-ups go to the same agy conversation with `--resume`: a bare `--resume` continues the latest agy conversation of this Claude Code session only (if it has none, the run stops; find another session's conversation with `/agy:conversations --workspace` and pass its id); cross-command and external UUID resumes include the new command's role.
+The start line names the command, model, effort and access level. The info lines give the conversation and job ids and report blocked calls, workspace changes and notable conditions. Models are named by slug, marked `(plugin default)` or `(agy's current model)` when the command did not name one, and the effort appears only when the name does not already carry it as a tier; an info line names both when that tier differs from the requested effort. `--model` takes a slug or a family alias, never agy's display name; `/agy:models` lists the account's slugs with their display names. Point out unexpected changes during read jobs. Claude Code manages attached jobs as background tasks. Use `--detach` if an unattended job needs to outlive Claude Code's time limit, then retrieve it with `/agy:status <id>` and `/agy:result <id>`.
 
 ## Local storage and privacy
 
-Everything agy reads (prompts, code, diffs, the transcript in a transfer) goes to Google. Warn the user before sending confidential material. The plugin keeps job records (settings, prompts, outputs, and transfer transcript copies) and the conversation ledger under `~/.agy-cc/` (overridable with `AGY_CC_HOME`). `/agy:cleanup` and `/agy:conversations clean` delete agy's own saved conversations, never the user's handoff or external conversations.
+Everything agy reads (prompts, code, diffs, the transcript in a transfer) goes to Google. Warn the user before sending confidential material. The plugin keeps job records (settings, prompts, outputs, and transfer transcript copies) and the conversation ledger under `~/.cc-agy/` (overridable with `CC_AGY_HOME`). `/agy:cleanup` and `/agy:conversations clean` select deletion candidates from the conversation ledger. Show them and ask which to delete with AskUserQuestion before passing the confirmed full UUIDs to the internal delete action. The command instructions specify how to ask for small and large selections. Handoff and external conversations are under the user's control.
