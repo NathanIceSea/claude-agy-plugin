@@ -3,7 +3,7 @@
   "owner": { "name": "NathanIceSea" },
   "metadata": {
     "description": "Use Google Antigravity (the agy CLI) from Claude Code as a second model: independent plans, reviews, research, delegated edits and session handoff, with per-run access levels enforced through agy settings.",
-    "version": "3.0.0"
+    "version": "4.0.0"
   },
   "plugins": [
     {
