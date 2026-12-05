@@ -3,7 +3,7 @@ name: agy
 description: Use Google Antigravity (the agy CLI) as a second model from Claude Code: independent plans, reviews, research, delegated edits and session handoff through the /agy:* commands. TRIGGER when the user asks to consult agy, Antigravity or Gemini, wants a second model's plan, review or opinion, or wants to hand work over to agy. Do not use it on your own initiative for tasks the user did not ask to send to agy.
 ---
 
-# agy-cc: a second model in Claude Code
+# cc-agy: a second model in Claude Code
 
 agy is Google's Antigravity CLI. This plugin runs it headlessly in the workspace root and returns its answer. It is a second opinion from another model, not ground truth: attribute its output to agy and apply your own judgment.
 
@@ -54,4 +54,4 @@ The start line names the command, model, effort and access level. The info lines
 
 ## Local storage and privacy
 
-Everything agy reads (prompts, code, diffs, the transcript in a transfer) goes to Google. Warn the user before sending confidential material. The plugin keeps job records (settings, prompts, outputs, and transfer transcript copies) and the conversation ledger under `~/.agy-cc/` (overridable with `AGY_CC_HOME`). `/agy:cleanup` and `/agy:conversations clean` select deletion candidates from the conversation ledger. Show them and ask which to delete with AskUserQuestion before passing the confirmed full UUIDs to the internal delete action. The command instructions specify how to ask for small and large selections. Handoff and external conversations are under the user's control.
+Everything agy reads (prompts, code, diffs, the transcript in a transfer) goes to Google. Warn the user before sending confidential material. The plugin keeps job records (settings, prompts, outputs, and transfer transcript copies) and the conversation ledger under `~/.cc-agy/` (overridable with `CC_AGY_HOME`). `/agy:cleanup` and `/agy:conversations clean` select deletion candidates from the conversation ledger. Show them and ask which to delete with AskUserQuestion before passing the confirmed full UUIDs to the internal delete action. The command instructions specify how to ask for small and large selections. Handoff and external conversations are under the user's control.

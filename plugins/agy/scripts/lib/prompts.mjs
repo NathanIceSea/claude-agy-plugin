@@ -54,10 +54,10 @@ export function continuationRequest(denied) {
     "Continue the task with the tools you are allowed to use and give your final answer now.";
 }
 
-/** Short title line: "[agy-cc plan] add caching to the API client". */
+/** Short title line: "[cc-agy plan] add caching to the API client". */
 export function labelLine(kind, preview) {
   const text = String(preview ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
-  return `[agy-cc ${kind}]${text ? ` ${text}` : ""}`;
+  return `[cc-agy ${kind}]${text ? ` ${text}` : ""}`;
 }
 
 /** Assemble the prompt from its parts; empty parts are left out. */

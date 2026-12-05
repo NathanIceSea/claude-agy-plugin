@@ -22,7 +22,7 @@ test("ask: label line, read-level settings, policy first, request last, answer a
   assert.match(r.stdout, /^\[agy\] starting ask · model gemini-4-hydrogen-low · level read\n/, "model and effort are printed before agy runs");
   assert.match(r.stdout, /\[agy\] model gemini-4-hydrogen-low · level read · conversation 11111111-2222-3333-4444-555555555555 · job \d{8}-\d{6}-[a-z0-9]{4}/);
   const [call] = runs(log);
-  assert.match(call.prompt, /^\[agy-cc ask\] What does a\.js do\?\n\nSESSION POLICY/);
+  assert.match(call.prompt, /^\[cc-agy ask\] What does a\.js do\?\n\nSESSION POLICY/);
   assert.ok(call.prompt.trimEnd().endsWith("What does a.js do?"));
   assert.match(call.prompt, /Do not open, print or quote secret files \(\.env/);
   assert.equal(call.settings.toolPermission, "proceed-in-sandbox");
@@ -56,12 +56,12 @@ test("without --model the run names agy's current model and its effort, from agy
   const repo = makeRepo({ "a.js": "1\n" });
   const settings = join(tempDir(), "settings.json");
   writeFileSync(settings, JSON.stringify({ model: "Gemini 4 Hydrogen (Low)" }));
-  const withSetting = fakeEnv({ AGY_SETTINGS: settings });
+  const withSetting = fakeEnv({ CC_AGY_SETTINGS: settings });
   const a = await runCompanion(["ask", "--input", inputFile(tempDir(), "--prompt hi")], { cwd: repo, env: withSetting.env });
   // Without a cached model list the recorded name has no known slug and is shown as recorded.
   assert.match(a.stdout, /^\[agy\] starting ask · model agy's current model \(Gemini 4 Hydrogen \(Low\)\) · level read/);
   assert.match(a.stdout, /\[agy\] model agy's current model \(Gemini 4 Hydrogen \(Low\)\) · level read · conversation/);
-  const without = fakeEnv({ AGY_SETTINGS: join(tempDir(), "missing.json") });
+  const without = fakeEnv({ CC_AGY_SETTINGS: join(tempDir(), "missing.json") });
   const b = await runCompanion(["ask", "--input", inputFile(tempDir(), "--prompt hi")], { cwd: repo, env: without.env });
   assert.match(b.stdout, /\[agy\] model agy's current model · effort default · level read · conversation/);
   assert.ok(!runs(without.log)[0].args.includes("--model"));
@@ -71,7 +71,7 @@ test("without --model the run names agy's current model and its effort, from agy
 
 test("auto is refused without a sandbox; read then denies all commands", async () => {
   const repo = makeRepo({ "a.js": "1\n" });
-  const { env, log } = fakeEnv({ AGY_CC_SANDBOX: "0" });
+  const { env, log } = fakeEnv({ CC_AGY_SANDBOX: "0" });
   const r = await runCompanion(["rescue", "--input", inputFile(tempDir(), "--auto --prompt fix")], { cwd: repo, env });
   assert.equal(r.code, 2);
   assert.match(r.stdout, /needs agy's terminal sandbox/);
@@ -107,7 +107,7 @@ test("review with sandbox: sends file list & git diff instructions, never embeds
 test("review without sandbox: collects bounded diff and omits secret filenames and contents from prompt", async () => {
   const repo = makeRepo({ "a.js": "export const add = (a, b) => a - b;\n", ".env": "TRACKED_SECRET=old\n" });
   writeFiles(repo, { "a.js": "export const add = (a, b) => a + b;\n", ".env": "TRACKED_SECRET=new-leaked\n", "credentials/acme.json": "CLIENT_SECRET=1\n" });
-  const { env, log } = fakeEnv({ AGY_CC_SANDBOX: "0", FAKE_AGY_SCENARIO: "review" });
+  const { env, log } = fakeEnv({ CC_AGY_SANDBOX: "0", FAKE_AGY_SCENARIO: "review" });
   const r = await runCompanion(["review", "--input", inputFile(tempDir(), "")], { cwd: repo, env });
   assert.equal(r.code, 0, r.stdout);
   const [call] = runs(log);
@@ -289,7 +289,7 @@ test("transfer: runs attached, uses the hook's transcript, rejects --write/--res
   const s2 = join(projDir, "session-2.jsonl");
   writeFileSync(s1, '{"type":"user"}\n');
   writeFileSync(s2, '{"type":"user"}\n');
-  const { env, log } = fakeEnv({ CLAUDE_CONFIG_DIR: cfg, AGY_CC_TRANSCRIPT: s1, AGY_CC_CLAUDE_SESSION_ID: "sess-a" });
+  const { env, log } = fakeEnv({ CLAUDE_CONFIG_DIR: cfg, CC_AGY_TRANSCRIPT: s1, CC_AGY_CLAUDE_SESSION_ID: "sess-a" });
 
   assert.equal((await runCompanion(["transfer", "--input", inputFile(tempDir(), "--write --prompt brief")], { cwd: repo, env })).code, 2);
   assert.equal((await runCompanion(["transfer", "--input", inputFile(tempDir(), "--resume --prompt brief")], { cwd: repo, env })).code, 2);
@@ -323,7 +323,7 @@ test("transfer without a usable transcript relies on the brief; with --detach it
   writeFileSync(s1, '{"type":"user"}\n');
 
   // The hook's path is the only source besides --source: a missing file means no transcript.
-  const missing = fakeEnv({ CLAUDE_CONFIG_DIR: cfg, AGY_CC_TRANSCRIPT: join(projDir, "gone.jsonl") });
+  const missing = fakeEnv({ CLAUDE_CONFIG_DIR: cfg, CC_AGY_TRANSCRIPT: join(projDir, "gone.jsonl") });
   const noCopy = await runCompanion(["transfer", "--input", inputFile(tempDir(), "--prompt Goal: finish the parser.")], { cwd: repo, env: missing.env });
   assert.equal(noCopy.code, 0, noCopy.stdout);
   assert.match(noCopy.stdout, /no session transcript was available \(this session's transcript was not found at /);
@@ -336,7 +336,7 @@ test("transfer without a usable transcript relies on the brief; with --detach it
   const viaSource = await runCompanion(["transfer", "--input", inputFile(tempDir(), `--source "${s1}" --prompt Goal: finish the parser.`)], { cwd: repo, env: missing.env });
   assert.match(viaSource.stdout, /--add-dir "/, "--source still supplies a transcript");
 
-  const { env } = fakeEnv({ CLAUDE_CONFIG_DIR: cfg, AGY_CC_TRANSCRIPT: s1, AGY_CC_CLAUDE_SESSION_ID: "sess-a" });
+  const { env } = fakeEnv({ CLAUDE_CONFIG_DIR: cfg, CC_AGY_TRANSCRIPT: s1, CC_AGY_CLAUDE_SESSION_ID: "sess-a" });
   const start = await runCompanion(["transfer", "--input", inputFile(tempDir(), "--detach --prompt Goal: finish the parser.")], { cwd: repo, env });
   assert.equal(start.code, 0, start.stdout);
   const id = /Started detached job (\S+) \(transfer · /.exec(start.stdout)?.[1];
@@ -352,7 +352,7 @@ test("transfer without a usable transcript relies on the brief; with --detach it
 
 test("clean and cleanup list candidates; confirmed deletion checks management, existence and running jobs", async () => {
   const repo = makeRepo({ "a.js": "1\n" });
-  const { env, home, convs, log } = fakeEnv({ AGY_CC_CLAUDE_SESSION_ID: "sess-1" });
+  const { env, home, convs, log } = fakeEnv({ CC_AGY_CLAUDE_SESSION_ID: "sess-1" });
   const [remove, missing, active, release, external, recent] = ["01234567", "12345678", "23456789", "3456789a", "456789ab", "56789abc"]
     .map((prefix) => prefix + "-2222-3333-4444-555555555555");
   const ledgerFile = join(home, "conversations.json");
@@ -365,11 +365,11 @@ test("clean and cleanup list candidates; confirmed deletion checks management, e
   ) }));
   writeFileSync(convs, JSON.stringify(Object.fromEntries([remove, active, release, external]
     .map((id) => [id, { id, size: "8 KB", modifiedAt: Date.now() - 86400000 * 8 }]))));
-  const prev = process.env.AGY_CC_HOME;
+  const prev = process.env.CC_AGY_HOME;
   const activeJobId = "20261129-010203-busy";
-  process.env.AGY_CC_HOME = home;
+  process.env.CC_AGY_HOME = home;
   try { createJob(repo, { id: activeJobId, kind: "ask", level: "read", conversationId: active }); }
-  finally { if (prev === undefined) delete process.env.AGY_CC_HOME; else process.env.AGY_CC_HOME = prev; }
+  finally { if (prev === undefined) delete process.env.CC_AGY_HOME; else process.env.CC_AGY_HOME = prev; }
   const run = (...args) => runCompanion(args, { cwd: repo, env });
   const calls = () => readFakeLog(log).filter(({ args }) => args[0] === "conversations");
   const shown = await run("conversations", "show", remove.slice(0, 6));
@@ -415,9 +415,9 @@ test("clean and cleanup list candidates; confirmed deletion checks management, e
   assert.match(done.stdout, new RegExp(external + ".*not managed"));
   assert.deepEqual(calls().filter(({ args }) => args[1] === "clean").map(({ args }) => args.slice(3)), [[remove]]);
   assert.deepEqual(Object.keys(JSON.parse(readFileSync(ledgerFile, "utf8")).conversations), [active, recent]);
-  process.env.AGY_CC_HOME = home;
+  process.env.CC_AGY_HOME = home;
   try { assert.ok(!readJob(repo, activeJobId).conversationDeleted); }
-  finally { if (prev === undefined) delete process.env.AGY_CC_HOME; else process.env.AGY_CC_HOME = prev; }
+  finally { if (prev === undefined) delete process.env.CC_AGY_HOME; else process.env.CC_AGY_HOME = prev; }
 });
 
 test("failed batches recheck a recognized list or fall back to individual deletes", async () => {
@@ -500,7 +500,7 @@ test("agy's conversation list: unrecognized or failed output is shown and change
 });
 
 test("write level stops and warns when workspace path has glob chars blocking .git protection; --allow-unprotected-git proceeds", async () => {
-  const parent = tempDir("agy-cc-glob-");
+  const parent = tempDir("cc-agy-glob-");
   const repo = join(parent, "project[1]");
   mkdirSync(repo, { recursive: true });
   gitSync(repo, "init", "-q");
@@ -540,18 +540,18 @@ test("external UUID --resume includes the current command's role", async () => {
 test("bare --resume stays in the current Claude Code session; without one it uses the workspace's newest", async () => {
   const repo = makeRepo({ "a.js": "1\n" });
   const { env, log } = fakeEnv({ FAKE_AGY_UNIQUE_CONV: "1" });
-  const a = await runCompanion(["ask", "--input", inputFile(tempDir(), "--prompt first")], { cwd: repo, env: { ...env, AGY_CC_CLAUDE_SESSION_ID: "sess-a" } });
+  const a = await runCompanion(["ask", "--input", inputFile(tempDir(), "--prompt first")], { cwd: repo, env: { ...env, CC_AGY_CLAUDE_SESSION_ID: "sess-a" } });
   const conv = /conversation ([0-9a-f-]{36})/.exec(a.stdout)?.[1];
   assert.ok(conv, a.stdout);
 
-  const other = await runCompanion(["ask", "--input", inputFile(tempDir(), "--resume --prompt again")], { cwd: repo, env: { ...env, AGY_CC_CLAUDE_SESSION_ID: "sess-b" } });
+  const other = await runCompanion(["ask", "--input", inputFile(tempDir(), "--resume --prompt again")], { cwd: repo, env: { ...env, CC_AGY_CLAUDE_SESSION_ID: "sess-b" } });
   assert.equal(other.code, 2, other.stdout);
   assert.match(other.stdout, /This Claude Code session has no earlier agy conversation/);
   assert.match(other.stdout, /\/agy:conversations --workspace/);
 
-  const byId = await runCompanion(["ask", "--input", inputFile(tempDir(), `--resume ${conv} --prompt again`)], { cwd: repo, env: { ...env, AGY_CC_CLAUDE_SESSION_ID: "sess-b" } });
+  const byId = await runCompanion(["ask", "--input", inputFile(tempDir(), `--resume ${conv} --prompt again`)], { cwd: repo, env: { ...env, CC_AGY_CLAUDE_SESSION_ID: "sess-b" } });
   assert.equal(byId.code, 0, byId.stdout);
-  const same = await runCompanion(["ask", "--input", inputFile(tempDir(), "--resume --prompt once more")], { cwd: repo, env: { ...env, AGY_CC_CLAUDE_SESSION_ID: "sess-a" } });
+  const same = await runCompanion(["ask", "--input", inputFile(tempDir(), "--resume --prompt once more")], { cwd: repo, env: { ...env, CC_AGY_CLAUDE_SESSION_ID: "sess-a" } });
   assert.equal(same.code, 0, same.stdout);
   const noSession = await runCompanion(["ask", "--input", inputFile(tempDir(), "--resume --prompt and again")], { cwd: repo, env });
   assert.equal(noSession.code, 0, noSession.stdout);
@@ -559,14 +559,14 @@ test("bare --resume stays in the current Claude Code session; without one it use
   assert.deepEqual(calls.slice(1).map((c) => c.args[c.args.indexOf("--conversation") + 1]), [conv, conv, conv]);
 
   // Claude Code's own CLAUDE_CODE_SESSION_ID wins over the hook's variable.
-  const fromClaude = await runCompanion(["ask", "--input", inputFile(tempDir(), "--resume --prompt via claude")], { cwd: repo, env: { ...env, CLAUDE_CODE_SESSION_ID: "sess-a", AGY_CC_CLAUDE_SESSION_ID: "sess-b" } });
+  const fromClaude = await runCompanion(["ask", "--input", inputFile(tempDir(), "--resume --prompt via claude")], { cwd: repo, env: { ...env, CLAUDE_CODE_SESSION_ID: "sess-a", CC_AGY_CLAUDE_SESSION_ID: "sess-b" } });
   assert.equal(fromClaude.code, 0, fromClaude.stdout);
-  const notHook = await runCompanion(["ask", "--input", inputFile(tempDir(), "--resume --prompt via claude")], { cwd: repo, env: { ...env, CLAUDE_CODE_SESSION_ID: "sess-c", AGY_CC_CLAUDE_SESSION_ID: "sess-a" } });
+  const notHook = await runCompanion(["ask", "--input", inputFile(tempDir(), "--resume --prompt via claude")], { cwd: repo, env: { ...env, CLAUDE_CODE_SESSION_ID: "sess-c", CC_AGY_CLAUDE_SESSION_ID: "sess-a" } });
   assert.equal(notHook.code, 2, notHook.stdout);
   assert.match(notHook.stdout, /This Claude Code session has no earlier agy conversation/);
   const setupClaude = await runCompanion(["setup", "--input", inputFile(tempDir(), "")], { cwd: repo, env: { ...env, CLAUDE_CODE_SESSION_ID: "sess-a" } });
   assert.match(setupClaude.stdout, /Claude Code session: sess-a \(from Claude Code;/);
-  const setupHook = await runCompanion(["setup", "--input", inputFile(tempDir(), "")], { cwd: repo, env: { ...env, AGY_CC_CLAUDE_SESSION_ID: "sess-b" } });
+  const setupHook = await runCompanion(["setup", "--input", inputFile(tempDir(), "")], { cwd: repo, env: { ...env, CC_AGY_CLAUDE_SESSION_ID: "sess-b" } });
   assert.match(setupHook.stdout, /Claude Code session: sess-b \(from the plugin's SessionStart hook;/);
 });
 
@@ -633,15 +633,15 @@ test("setup reads the model list live (failed and unrecognized are told apart) a
 test("status reports unconfirmed child exit when killFailed is recorded", async () => {
   const repo = makeRepo({ "a.js": "1\n" });
   const { home, env } = fakeEnv();
-  const prevHome = process.env.AGY_CC_HOME;
-  process.env.AGY_CC_HOME = home;
+  const prevHome = process.env.CC_AGY_HOME;
+  process.env.CC_AGY_HOME = home;
   const id = "20261129-010203-kf01";
   try {
     createJob(repo, { id, kind: "ask", level: "read", preview: "stuck" });
     updateJob(repo, id, { status: "cancelled", killFailed: true, endedAt: new Date().toISOString() });
   } finally {
-    if (prevHome === undefined) delete process.env.AGY_CC_HOME;
-    else process.env.AGY_CC_HOME = prevHome;
+    if (prevHome === undefined) delete process.env.CC_AGY_HOME;
+    else process.env.CC_AGY_HOME = prevHome;
   }
   const single = await runCompanion(["status", "--input", inputFile(tempDir(), id)], { cwd: repo, env });
   assert.equal(single.code, 0, single.stdout);
@@ -783,8 +783,8 @@ test("a blank final response preserves the streamed answer and prevents a soft-d
 test("a review with only secret files in scope ends before running agy", async () => {
   const cwd = makeRepo({ "private/.ENV.Local": "token=before\n" });
   writeFiles(cwd, { "private/.ENV.Local": "token=after\n" });
-  for (const AGY_CC_SANDBOX of ["0", "1"]) {
-    const { env, log } = fakeEnv({ AGY_CC_SANDBOX });
+  for (const CC_AGY_SANDBOX of ["0", "1"]) {
+    const { env, log } = fakeEnv({ CC_AGY_SANDBOX });
     const r = await runCompanion(["review"], { cwd, env });
     assert.equal(r.code, 2);
     assert.match(r.stdout, /all changed files match secret-file names \(1\)/);
@@ -797,7 +797,7 @@ test("models reject labels, suggest cached slugs and use slugs in every run disp
   const { env, home, log } = fakeEnv();
   const label = "Gemini 4 Hydrogen (High)";
   const slug = "gemini-4-hydrogen-high";
-  writeFileSync(env.AGY_SETTINGS, JSON.stringify({ model: label }));
+  writeFileSync(env.CC_AGY_SETTINGS, JSON.stringify({ model: label }));
   const run = (...args) => runCompanion(args, { cwd, env });
   const modelList = await run("models");
   assert.match(modelList.stdout, new RegExp("Runs without --model use: model " + slug));

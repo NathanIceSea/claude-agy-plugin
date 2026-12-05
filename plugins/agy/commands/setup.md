@@ -18,7 +18,7 @@ Steps (run each command in the foreground, not with `run_in_background`):
 
 Report the result and, for anything failing, the fix:
 
-- agy not found → `/agy:install`, or set `AGY_BIN`.
+- agy not found → `/agy:install`, or set `CC_AGY_BIN`.
 - version below the minimum → `/agy:update`.
 - version FAILED or NOT RECOGNIZED → show agy's exit status and error, or relay the version output so the user can check it.
 - model list FAILED → if agy is not signed in, run `agy` once in a terminal to sign in; otherwise report agy's error.

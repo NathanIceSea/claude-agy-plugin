@@ -208,7 +208,7 @@ test("an escaped descendant cannot keep a job open and the unconfirmed exit is s
     const id = / · job (\S+)/.exec(out)?.[1];
     assert.ok(id, out);
     const previous = { ...process.env };
-    process.env.AGY_CC_HOME = home;
+    process.env.CC_AGY_HOME = home;
     try {
       const record = readJob(cwd, id);
       assert.equal(record.status, "done");

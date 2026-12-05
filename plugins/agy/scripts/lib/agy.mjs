@@ -26,7 +26,7 @@ function isRegularFile(p) {
 }
 
 export function findAgy() {
-  const env = process.env.AGY_BIN;
+  const env = process.env.CC_AGY_BIN;
   if (env) {
     const abs = resolvePath(env);
     if (isRegularFile(abs)) return abs;
@@ -41,7 +41,7 @@ export function findAgy() {
 }
 
 /**
- * The command line for running agy. AGY_BIN may point at a .mjs/.js file, which is run
+ * The command line for running agy. CC_AGY_BIN may point at a .mjs/.js file, which is run
  * with this Node binary; the test suite uses that to stand in a fake agy.
  */
 export function agyCommand(exe, args) {
@@ -104,9 +104,9 @@ export function compareSemver(a, b) {
   return 0;
 }
 
-/** agy's own settings file (read only; AGY_SETTINGS overrides the location for tests). */
+/** agy's own settings file (read only; CC_AGY_SETTINGS overrides the location for tests). */
 export function agyUserSettingsFile() {
-  return process.env.AGY_SETTINGS || join(homedir(), ".gemini", "antigravity-cli", "settings.json");
+  return process.env.CC_AGY_SETTINGS || join(homedir(), ".gemini", "antigravity-cli", "settings.json");
 }
 
 /**
@@ -229,8 +229,8 @@ export function sandboxStatus(exe = null) {
   const st = readState().sandbox;
   const sameBuild = !exe || !st?.fingerprint || st.fingerprint === agyFingerprint(exe);
   if (st && typeof st.available === "boolean" && sameBuild) return { available: st.available, method: "probe", detail: st.checkedAt };
-  if (process.env.AGY_CC_SANDBOX === "0") return { available: false, method: "env", detail: "AGY_CC_SANDBOX=0" };
-  if (process.env.AGY_CC_SANDBOX === "1") return { available: true, method: "env", detail: "AGY_CC_SANDBOX=1" };
+  if (process.env.CC_AGY_SANDBOX === "0") return { available: false, method: "env", detail: "CC_AGY_SANDBOX=0" };
+  if (process.env.CC_AGY_SANDBOX === "1") return { available: true, method: "env", detail: "CC_AGY_SANDBOX=1" };
   if (IS_WIN) {
     const build = Number(String(release()).split(".")[2] || 0);
     return { available: build >= 26100, method: "heuristic", detail: `Windows build ${build} (sandbox needs Windows 11 24H2 with the August 2026 update or later)` };

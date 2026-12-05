@@ -42,7 +42,7 @@ const RUN_KINDS = ["ask", "plan", "research", "review", "adversarial-review", "r
 const DEFAULT_LEVEL = { ask: "read", plan: "read", research: "read", review: "read", "adversarial-review": "read", rescue: "write", transfer: "read" };
 /** `status --wait` is a quick command run in the foreground: it waits at most this long, counted from start. */
 const STATUS_WAIT_SEC = 540;
-const INPUT_DIR_PREFIX = "agy-cc-input-";
+const INPUT_DIR_PREFIX = "cc-agy-input-";
 /** Footer reminder once this many tracked conversations are older than a week. */
 const CLEANUP_NUDGE_COUNT = 50;
 
@@ -52,7 +52,7 @@ class UserError extends Error {}
 
 function requireAgy() {
   const exe = findAgy();
-  if (!exe) throw new UserError("agy (Google Antigravity CLI) is not installed or not on PATH. Run /agy:install, or set AGY_BIN to the agy executable.");
+  if (!exe) throw new UserError("agy (Google Antigravity CLI) is not installed or not on PATH. Run /agy:install, or set CC_AGY_BIN to the agy executable.");
   return exe;
 }
 
@@ -932,11 +932,11 @@ function describeVersion(result) {
   return `NOT RECOGNIZED. agy printed:\n${quoteOutput(result.raw)}`;
 }
 
-const PROBE_TOKEN = "AGY_SANDBOX_OK";
+const PROBE_TOKEN = "CC_AGY_SANDBOX_OK";
 
 async function probeSandbox(exe, root) {
   const settings = buildSettings({ level: "read", sandbox: true });
-  const file = join(tmpdir(), `agy-cc-probe-${process.pid}.json`);
+  const file = join(tmpdir(), `cc-agy-probe-${process.pid}.json`);
   writeJson(file, settings);
   try {
     const prompt = `${labelLine("probe", "sandbox check")}\nRun exactly this terminal command and reply with its output only: echo ${PROBE_TOKEN}`;
@@ -956,7 +956,7 @@ async function cmdSetup(cwd, flags) {
   const root = resolveWorkspaceRoot(cwd);
   out(`node: ${process.version}`);
   const exe = findAgy();
-  out(`agy: ${exe || "NOT FOUND (run /agy:install, or set AGY_BIN)"}`);
+  out(`agy: ${exe || "NOT FOUND (run /agy:install, or set CC_AGY_BIN)"}`);
   if (!exe) return 1;
   const version = agyVersion(exe);
   const outdated = version.state === "ok" && compareSemver(version.version, MIN_AGY_VERSION) < 0;
@@ -980,7 +980,7 @@ async function cmdSetup(cwd, flags) {
   const session = claudeSessionInfo();
   out(session.id
     ? `Claude Code session: ${session.id} (from ${session.source}; runs and conversations are filed under it)`
-    : "Claude Code session: not detected. Claude Code provides it to the commands it runs (CLAUDE_CODE_SESSION_ID); the plugin's SessionStart hook also exports it (AGY_CC_CLAUDE_SESSION_ID). Until then runs are not filed under a session, and --resume without an id uses the newest conversation in the workspace.");
+    : "Claude Code session: not detected. Claude Code provides it to the commands it runs (CLAUDE_CODE_SESSION_ID); the plugin's SessionStart hook also exports it (CC_AGY_CLAUDE_SESSION_ID). Until then runs are not filed under a session, and --resume without an id uses the newest conversation in the workspace.");
   out(`data directory: ${dataDir()} (job records, prompts and outputs are kept here)`);
   out(`workspace: ${root}`);
   return listed && version.state === "ok" && !outdated ? 0 : 1;
@@ -1018,7 +1018,7 @@ function cmdInstall(flags) {
   }
   const now = findAgy();
   if (now) { out(`\nagy installed: ${now}\nNext: run \`agy\` once in a terminal to sign in, then /agy:setup.`); return 0; }
-  out(`\nThe installer finished (exit ${r.status}) but agy was not found. Open a new terminal (PATH may have changed) or set AGY_BIN.`);
+  out(`\nThe installer finished (exit ${r.status}) but agy was not found. Open a new terminal (PATH may have changed) or set CC_AGY_BIN.`);
   return 1;
 }
 

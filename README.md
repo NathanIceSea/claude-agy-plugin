@@ -1,4 +1,4 @@
-# agy-cc: Google Antigravity for Claude Code
+# cc-agy: Google Antigravity for Claude Code
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
@@ -27,7 +27,7 @@ Everything agy reads is sent to Google: prompts, code, diffs, and for a handoff 
 
 ```text
 /plugin marketplace add NathanIceSea/claude-agy-plugin
-/plugin install agy@agy-cc
+/plugin install agy@cc-agy
 /reload-plugins
 /agy:setup
 ```
@@ -147,9 +147,9 @@ Three things are involved. A **Claude Code session** is your session with Claude
 
 ## Local data
 
-- The plugin keeps a jobs directory `jobs/` and the conversation ledger `conversations.json` under `~/.agy-cc/` (change it with `AGY_CC_HOME`). Each job's directory holds its generated settings, full prompt, progress log, answer, and for a handoff the copied session transcript; the latest 50 finished jobs are kept per workspace.
+- The plugin keeps a jobs directory `jobs/` and the conversation ledger `conversations.json` under `~/.cc-agy/` (change it with `CC_AGY_HOME`). Each job's directory holds its generated settings, full prompt, progress log, answer, and for a handoff the copied session transcript; the latest 50 finished jobs are kept per workspace.
 - `/agy:cleanup` and `/agy:conversations clean` delete agy's conversations only, never the local job records.
-- The SessionStart hook refreshes `AGY_CC_TRANSCRIPT` for handoff and `AGY_CC_CLAUDE_SESSION_ID` as the session id fallback. Claude Code's `CLAUDE_CODE_SESSION_ID` takes precedence.
+- The SessionStart hook refreshes `CC_AGY_TRANSCRIPT` for handoff and `CC_AGY_CLAUDE_SESSION_ID` as the session id fallback. Claude Code's `CLAUDE_CODE_SESSION_ID` takes precedence.
 
 ## Troubleshooting
 
@@ -167,12 +167,12 @@ npm test
 
 # Smoke test against the real agy (spends quota)
 # Git Bash / POSIX:
-AGY_SMOKE=1 npm run smoke
+CC_AGY_SMOKE=1 npm run smoke
 ```
 
 ```powershell
 # Smoke test in Windows PowerShell:
-$env:AGY_SMOKE = '1'; npm run smoke
+$env:CC_AGY_SMOKE = '1'; npm run smoke
 ```
 
 The design and implementation details are in [docs/design.md](docs/design.md).

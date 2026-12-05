@@ -135,7 +135,7 @@ export function envWithSanitizedPath(env = process.env, { win = IS_WIN } = {}) {
 
 /** Root of everything the plugin stores: config, model cache, job records. */
 export function dataDir() {
-  return canonicalPath(process.env.AGY_CC_HOME || join(homedir(), ".agy-cc"));
+  return canonicalPath(process.env.CC_AGY_HOME || join(homedir(), ".cc-agy"));
 }
 
 /** Create a private directory (owner-only on POSIX; Windows ignores the mode). */

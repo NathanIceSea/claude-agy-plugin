@@ -151,13 +151,13 @@ test("branch review with --base preserves rename source and omits renamed secret
 });
 
 test("inspectGitPaths covers linked worktrees, alternate GIT_INDEX_FILE, and non-git directories", () => {
-  const nonGit = tempDir("agy-cc-nongit-");
+  const nonGit = tempDir("cc-agy-nongit-");
   const ng = inspectGitPaths(nonGit);
   assert.equal(ng.isRepo, false);
   assert.equal(ng.error, null);
 
   const repo = makeRepo({ "a.js": "1\n" });
-  const wt = join(tempDir("agy-cc-wt-"), "linked");
+  const wt = join(tempDir("cc-agy-wt-"), "linked");
   gitSync(repo, "worktree", "add", "-q", "-b", "wt-branch", wt);
   const dirs = inspectGitPaths(wt).paths;
   assert.ok(dirs.includes(resolve(wt, ".git")));
@@ -272,7 +272,7 @@ test("git runs with LC_ALL=C, so its messages can be matched whatever the user's
   assert.equal(env.GIT_LITERAL_PATHSPECS, undefined);
   assert.equal(env.HOME, "/h");
   // A non-git directory under a non-English locale is still recognized as one.
-  const nonGit = tempDir("agy-cc-nongit-");
+  const nonGit = tempDir("cc-agy-nongit-");
   const prev = { LANG: process.env.LANG, LANGUAGE: process.env.LANGUAGE };
   process.env.LANG = "de_DE.UTF-8";
   process.env.LANGUAGE = "de";
@@ -285,7 +285,7 @@ test("git runs with LC_ALL=C, so its messages can be matched whatever the user's
 });
 
 test("workspaceRoot and inspectGitPaths report timeouts instead of silently treating a repo subdir as non-git", () => {
-  const nonGit = tempDir("agy-cc-nongit-");
+  const nonGit = tempDir("cc-agy-nongit-");
   assert.equal(workspaceRoot(nonGit), resolve(nonGit));
 
   const repo = makeRepo({ "a.js": "1\n" });
@@ -309,7 +309,7 @@ test("git() resolves executable from trusted absolute PATH entries only and neve
   const realGit = findGit();
   assert.ok(realGit, "git is found on current PATH");
   const gitBinDir = dirname(realGit);
-  const nonGit = tempDir("agy-cc-nogit-path-");
+  const nonGit = tempDir("cc-agy-nogit-path-");
   const prevPath = process.env.PATH;
   try {
     process.env.PATH = ".";
@@ -389,7 +389,7 @@ test("sanitizedPath and envWithSanitizedPath enforce platform PATH rules and nev
 });
 
 test("canonicalPath and workspaceRoot normalize Windows drive and directory casing", () => {
-  const base = tempDir("agy-cc-case-");
+  const base = tempDir("cc-agy-case-");
   const realDir = join(base, "MixedCaseSub");
   mkdirSync(realDir, { recursive: true });
   writeFileSync(join(realDir, ".env"), "S=1\n");

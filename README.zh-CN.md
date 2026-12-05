@@ -1,4 +1,4 @@
-# agy-cc: 在 Claude Code 中使用 Google Antigravity
+# cc-agy: 在 Claude Code 中使用 Google Antigravity
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
@@ -27,7 +27,7 @@ agy 读到的一切都会发送给 Google，包括提示词、代码、diff，�
 
 ```text
 /plugin marketplace add NathanIceSea/claude-agy-plugin
-/plugin install agy@agy-cc
+/plugin install agy@cc-agy
 /reload-plugins
 /agy:setup
 ```
@@ -147,9 +147,9 @@ agy 读到的一切都会发送给 Google，包括提示词、代码、diff，�
 
 ## 本地数据
 
-- 插件在 `~/.agy-cc/`（可用环境变量 `AGY_CC_HOME` 改位置）下保存任务目录 `jobs/` 和对话台账 `conversations.json`。任务目录里有每个任务生成的配置、完整提示词、进度日志、回答，以及交接时的会话记录副本；每个工作区保留最近 50 条已结束的任务记录。
+- 插件在 `~/.cc-agy/`（可用环境变量 `CC_AGY_HOME` 改位置）下保存任务目录 `jobs/` 和对话台账 `conversations.json`。任务目录里有每个任务生成的配置、完整提示词、进度日志、回答，以及交接时的会话记录副本；每个工作区保留最近 50 条已结束的任务记录。
 - `/agy:cleanup` 和 `/agy:conversations clean` 只删除 agy 里的对话，不删本地任务记录。
-- 会话启动钩子更新交接使用的 `AGY_CC_TRANSCRIPT` 和作为会话 ID 后备来源的 `AGY_CC_CLAUDE_SESSION_ID`。优先使用 Claude Code 提供的 `CLAUDE_CODE_SESSION_ID`。
+- 会话启动钩子更新交接使用的 `CC_AGY_TRANSCRIPT` 和作为会话 ID 后备来源的 `CC_AGY_CLAUDE_SESSION_ID`。优先使用 Claude Code 提供的 `CLAUDE_CODE_SESSION_ID`。
 
 ## 常见问题
 
@@ -166,12 +166,12 @@ agy 读到的一切都会发送给 Google，包括提示词、代码、diff，�
 npm test
 
 # 用真实的 agy 跑冒烟测试，会消耗额度（Git Bash / POSIX）
-AGY_SMOKE=1 npm run smoke
+CC_AGY_SMOKE=1 npm run smoke
 ```
 
 ```powershell
 # Windows PowerShell 跑冒烟测试
-$env:AGY_SMOKE = '1'; npm run smoke
+$env:CC_AGY_SMOKE = '1'; npm run smoke
 ```
 
 插件的设计与实现细节见 [docs/design.md](docs/design.md)（英文）。

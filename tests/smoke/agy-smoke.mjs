@@ -1,20 +1,20 @@
 #!/usr/bin/env node
-// Smoke test against the REAL agy CLI. It spends quota, so it only runs with AGY_SMOKE=1:
+// Smoke test against the REAL agy CLI. It spends quota, so it only runs with CC_AGY_SMOKE=1:
 //
-//   Git Bash / POSIX:  AGY_SMOKE=1 node tests/smoke/agy-smoke.mjs
-//   PowerShell:        $env:AGY_SMOKE = '1'; node tests/smoke/agy-smoke.mjs
+//   Git Bash / POSIX:  CC_AGY_SMOKE=1 node tests/smoke/agy-smoke.mjs
+//   PowerShell:        $env:CC_AGY_SMOKE = '1'; node tests/smoke/agy-smoke.mjs
 //
 // Options (environment):
-//   AGY_SMOKE_DIR    parent folder for this run's unique scratch dir (default: <repo>/smoke.scratch).
+//   CC_AGY_SMOKE_DIR    parent folder for this run's unique scratch dir (default: <repo>/smoke.scratch).
 //                    Keep it outside the user profile on Windows: the sandbox cannot stat parents under AppData.
-//   AGY_SMOKE_MODEL  model slug for runs (default: agy's current model)
-//   AGY_SMOKE_ONLY   comma-separated step names to run (default: all; prerequisites are included automatically)
-//   AGY_SMOKE_KEEP   set to 1 to keep this run's scratch directory and agy conversations; the
+//   CC_AGY_SMOKE_MODEL  model slug for runs (default: agy's current model)
+//   CC_AGY_SMOKE_ONLY   comma-separated step names to run (default: all; prerequisites are included automatically)
+//   CC_AGY_SMOKE_KEEP   set to 1 to keep this run's scratch directory and agy conversations; the
 //                    scratch directory then also holds each direct agy run's tool calls and
 //                    agy's own log of every call (raw-*.json, agy-log-*.log)
 //
 // Every step prints PASS / FAIL.
-// At the end the agy conversations this run created are deleted unless AGY_SMOKE_KEEP=1.
+// At the end the agy conversations this run created are deleted unless CC_AGY_SMOKE_KEEP=1.
 import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -27,10 +27,10 @@ import { UUID_RE } from "../../plugins/agy/scripts/lib/args.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const COMPANION = resolve(HERE, "..", "..", "plugins", "agy", "scripts", "agy-companion.mjs");
-const BASE = resolve(process.env.AGY_SMOKE_DIR || join(HERE, "..", "..", "smoke.scratch"));
-const MODEL = process.env.AGY_SMOKE_MODEL || "";
-const RAW_ONLY = (process.env.AGY_SMOKE_ONLY || "").split(",").map((s) => s.trim()).filter(Boolean);
-const KEEP = process.env.AGY_SMOKE_KEEP === "1";
+const BASE = resolve(process.env.CC_AGY_SMOKE_DIR || join(HERE, "..", "..", "smoke.scratch"));
+const MODEL = process.env.CC_AGY_SMOKE_MODEL || "";
+const RAW_ONLY = (process.env.CC_AGY_SMOKE_ONLY || "").split(",").map((s) => s.trim()).filter(Boolean);
+const KEEP = process.env.CC_AGY_SMOKE_KEEP === "1";
 const AGY_LOG_DIR = join(homedir(), ".gemini", "antigravity-cli", "log");
 
 const STEPS = [
@@ -47,16 +47,16 @@ const STEPS = [
 ];
 const PREREQS = { "plan-resume": ["plan"] };
 
-if (process.env.AGY_SMOKE !== "1") {
+if (process.env.CC_AGY_SMOKE !== "1") {
   console.log("agy smoke test: spends agy quota, so it does not run by default.");
   console.log(`Steps: ${STEPS.join(", ")}`);
-  console.log("Run with AGY_SMOKE=1 (PowerShell: $env:AGY_SMOKE = '1'; npm run smoke).");
+  console.log("Run with CC_AGY_SMOKE=1 (PowerShell: $env:CC_AGY_SMOKE = '1'; npm run smoke).");
   process.exit(0);
 }
 
 for (const name of RAW_ONLY) {
   if (!STEPS.includes(name)) {
-    console.error(`Unknown AGY_SMOKE_ONLY step "${name}". Valid steps: ${STEPS.join(", ")}`);
+    console.error(`Unknown CC_AGY_SMOKE_ONLY step "${name}". Valid steps: ${STEPS.join(", ")}`);
     process.exit(2);
   }
 }
@@ -68,18 +68,18 @@ for (const name of [...SELECTED]) {
 mkdirSync(BASE, { recursive: true });
 const runDir = mkdtempSync(join(BASE, "run-"));
 const repo = join(runDir, "smoke-repo");
-const home = join(runDir, "agy-cc-home");
+const home = join(runDir, "cc-agy-home");
 const claudeCfg = join(runDir, "claude-config");
 
 const cleanEnv = { ...process.env };
 for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]) {
   delete cleanEnv[k];
 }
-delete cleanEnv.AGY_CC_SANDBOX;
+delete cleanEnv.CC_AGY_SANDBOX;
 delete cleanEnv.CLAUDE_CODE_SESSION_ID;
-delete cleanEnv.AGY_CC_CLAUDE_SESSION_ID;
-delete cleanEnv.AGY_CC_TRANSCRIPT;
-const env = { ...cleanEnv, AGY_CC_HOME: home, CLAUDE_CONFIG_DIR: claudeCfg };
+delete cleanEnv.CC_AGY_CLAUDE_SESSION_ID;
+delete cleanEnv.CC_AGY_TRANSCRIPT;
+const env = { ...cleanEnv, CC_AGY_HOME: home, CLAUDE_CONFIG_DIR: claudeCfg };
 
 const git = (...a) => {
   const r = spawnSync("git", a, { cwd: repo, encoding: "utf8", env: cleanEnv });
@@ -88,9 +88,9 @@ const git = (...a) => {
 };
 /** agy calls that spend quota (model runs), counted for the summary. */
 let calls = 0;
-/** agy conversations this run created, deleted at the end unless AGY_SMOKE_KEEP=1. */
+/** agy conversations this run created, deleted at the end unless CC_AGY_SMOKE_KEEP=1. */
 const created = new Set();
-/** With AGY_SMOKE_KEEP=1, copy agy's own log of every call started since `since` (it records model and safety-check details). */
+/** With CC_AGY_SMOKE_KEEP=1, copy agy's own log of every call started since `since` (it records model and safety-check details). */
 function saveAgyLogs(step, since) {
   if (!KEEP) return;
   try {
@@ -167,7 +167,7 @@ function companion(args, prompt, options = "") {
 
 /**
  * Run agy directly with generated settings and no session policy: hard enforcement checks,
- * and the user's own continuation of a handoff. With AGY_SMOKE_KEEP=1 the tool calls,
+ * and the user's own continuation of a handoff. With CC_AGY_SMOKE_KEEP=1 the tool calls,
  * result and agy's log are saved in the scratch directory.
  */
 async function rawRun(step, settings, prompt, { conversation = null, addDirs = [] } = {}) {
@@ -187,7 +187,7 @@ async function rawRun(step, settings, prompt, { conversation = null, addDirs = [
   }
 }
 
-/** Delete the agy conversations this run created (or print the command with AGY_SMOKE_KEEP=1). */
+/** Delete the agy conversations this run created (or print the command with CC_AGY_SMOKE_KEEP=1). */
 function cleanupConversations() {
   try {
     const ledgerFile = join(home, "conversations.json");

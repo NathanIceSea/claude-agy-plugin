@@ -1,7 +1,7 @@
 // The current Claude Code session, and its transcript for /agy:transfer.
 // The session id comes from Claude Code (CLAUDE_CODE_SESSION_ID), else from the plugin's
 // SessionStart hook. The transcript is the one given with --source, else the path Claude
-// Code reported to the hook (transcript_path, exported as AGY_CC_TRANSCRIPT); the plugin
+// Code reported to the hook (transcript_path, exported as CC_AGY_TRANSCRIPT); the plugin
 // never guesses one, since a guess could hand over another session.
 import { chmodSync, copyFileSync, existsSync, lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
@@ -20,7 +20,7 @@ export function claudeConfigDir() {
  */
 export function claudeSessionInfo() {
   if (process.env.CLAUDE_CODE_SESSION_ID) return { id: process.env.CLAUDE_CODE_SESSION_ID, source: "Claude Code" };
-  if (process.env.AGY_CC_CLAUDE_SESSION_ID) return { id: process.env.AGY_CC_CLAUDE_SESSION_ID, source: "the plugin's SessionStart hook" };
+  if (process.env.CC_AGY_CLAUDE_SESSION_ID) return { id: process.env.CC_AGY_CLAUDE_SESSION_ID, source: "the plugin's SessionStart hook" };
   return { id: null, source: null };
 }
 
@@ -50,7 +50,7 @@ export function validateSource(src) {
  */
 export function pickTranscript({ source = null } = {}) {
   if (source) return { path: validateSource(source), how: "given with --source" };
-  const hookPath = process.env.AGY_CC_TRANSCRIPT;
+  const hookPath = process.env.CC_AGY_TRANSCRIPT;
   if (!hookPath) return { path: null, why: "the plugin's SessionStart hook did not report this session's transcript" };
   let st = null;
   try { st = lstatSync(hookPath); } catch {}

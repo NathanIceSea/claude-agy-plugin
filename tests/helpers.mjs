@@ -16,17 +16,17 @@ export const FAKE_AGY = join(HERE, "fixtures", "fake-agy.mjs");
  * behind a symlink (/var -> /private/var on macOS); git and the plugin report the real
  * path, so tests that compare paths must start from it too.
  */
-export function tempDir(prefix = "agy-cc-test-") {
+export function tempDir(prefix = "cc-agy-test-") {
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
   created.push(dir);
   return dir;
 }
 
 // Every test file runs in its own process; remove its temporary directories when it exits.
-// Set AGY_CC_KEEP_TEST_DIRS=1 to keep them for debugging a failure.
+// Set CC_AGY_KEEP_TEST_DIRS=1 to keep them for debugging a failure.
 const created = [];
 process.on("exit", () => {
-  if (process.env.AGY_CC_KEEP_TEST_DIRS === "1") return;
+  if (process.env.CC_AGY_KEEP_TEST_DIRS === "1") return;
   for (const dir of created) {
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 2 }); } catch {}
   }
@@ -34,7 +34,7 @@ process.on("exit", () => {
 
 // An empty git configuration, so the developer's global and system settings (hooks,
 // autocrlf, signing, default branch...) cannot change what the tests observe.
-const EMPTY_GITCONFIG = join(tempDir("agy-cc-gitconfig-"), "gitconfig");
+const EMPTY_GITCONFIG = join(tempDir("cc-agy-gitconfig-"), "gitconfig");
 writeFileSync(EMPTY_GITCONFIG, "");
 
 /**
@@ -59,7 +59,7 @@ export function gitSync(cwd, ...args) {
 
 /** A git repository with the given files committed (or left untracked with commit: false). */
 export function makeRepo(files = {}, { commit = true } = {}) {
-  const dir = tempDir("agy-cc-repo-");
+  const dir = tempDir("cc-agy-repo-");
   gitSync(dir, "init", "-q");
   gitSync(dir, "config", "user.email", "test@example.com");
   gitSync(dir, "config", "user.name", "test");
@@ -82,25 +82,25 @@ export function writeFiles(dir, files) {
 
 /** Environment for running the companion against the fake agy. */
 export function fakeEnv(extra = {}) {
-  const home = tempDir("agy-cc-home-");
+  const home = tempDir("cc-agy-home-");
   const log = join(home, "fake-agy.log");
   const convs = join(home, "fake-agy-convs.json");
   const base = cleanGitEnv();
   // Tests run inside a Claude Code session may inherit its session variables.
   delete base.CLAUDE_CODE_SESSION_ID;
-  delete base.AGY_CC_CLAUDE_SESSION_ID;
-  delete base.AGY_CC_TRANSCRIPT;
+  delete base.CC_AGY_CLAUDE_SESSION_ID;
+  delete base.CC_AGY_TRANSCRIPT;
   return {
     home,
     log,
     convs,
     env: {
       ...base,
-      AGY_BIN: FAKE_AGY,
-      AGY_CC_HOME: home,
-      AGY_CC_SANDBOX: "1",
+      CC_AGY_BIN: FAKE_AGY,
+      CC_AGY_HOME: home,
+      CC_AGY_SANDBOX: "1",
       // Never read the developer's real agy settings (its "model" names agy's current model).
-      AGY_SETTINGS: join(home, "agy-settings.json"),
+      CC_AGY_SETTINGS: join(home, "agy-settings.json"),
       FAKE_AGY_LOG: log,
       FAKE_AGY_CONVS: convs,
       FAKE_AGY_STATE: join(home, "fake-agy.count"),

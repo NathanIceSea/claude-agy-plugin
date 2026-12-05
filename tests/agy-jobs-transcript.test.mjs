@@ -103,7 +103,7 @@ test("parseConversationList: rows by leading UUID, empty list by its first line,
 });
 
 test("job records: id validation, atomic claim/cancel/finish, stale reconcile and deleted filter", () => {
-  process.env.AGY_CC_HOME = tempDir();
+  process.env.CC_AGY_HOME = tempDir();
   const root = tempDir();
   const id = newJobId();
   assert.match(id, JOB_ID_RE);
@@ -181,11 +181,11 @@ test("job records: id validation, atomic claim/cancel/finish, stale reconcile an
   const left = listJobs(root);
   assert.ok(left.some((j) => j.id === activeId), "active jobs are kept");
   assert.equal(left.filter((j) => j.status !== "running").length, 3);
-  delete process.env.AGY_CC_HOME;
+  delete process.env.CC_AGY_HOME;
 });
 
 test("ledger: track, touch, resolveIds, annotate, reconcileMissing", () => {
-  process.env.AGY_CC_HOME = tempDir();
+  process.env.CC_AGY_HOME = tempDir();
   const id1 = "aaaaaaaa-1111-2222-3333-444444444444";
   const id2 = "bbbbbbbb-1111-2222-3333-444444444444";
   const t0 = new Date(Date.now() - 3600_000).toISOString();
@@ -239,20 +239,20 @@ test("ledger: track, touch, resolveIds, annotate, reconcileMissing", () => {
   assert.equal(ledger.isTracked(id2), false);
   assert.equal(ledger.isTracked(id3), true);
 
-  delete process.env.AGY_CC_HOME;
+  delete process.env.CC_AGY_HOME;
 });
 
 test("session id: Claude Code's variable first, then the hook's", () => {
-  const saved = { a: process.env.CLAUDE_CODE_SESSION_ID, b: process.env.AGY_CC_CLAUDE_SESSION_ID };
+  const saved = { a: process.env.CLAUDE_CODE_SESSION_ID, b: process.env.CC_AGY_CLAUDE_SESSION_ID };
   delete process.env.CLAUDE_CODE_SESSION_ID;
-  delete process.env.AGY_CC_CLAUDE_SESSION_ID;
+  delete process.env.CC_AGY_CLAUDE_SESSION_ID;
   assert.deepEqual(claudeSessionInfo(), { id: null, source: null });
-  process.env.AGY_CC_CLAUDE_SESSION_ID = "from-hook";
+  process.env.CC_AGY_CLAUDE_SESSION_ID = "from-hook";
   assert.deepEqual(claudeSessionInfo(), { id: "from-hook", source: "the plugin's SessionStart hook" });
   process.env.CLAUDE_CODE_SESSION_ID = "from-claude";
   assert.deepEqual(claudeSessionInfo(), { id: "from-claude", source: "Claude Code" });
   assert.equal(currentClaudeSession(), "from-claude");
-  for (const [k, v] of [["CLAUDE_CODE_SESSION_ID", saved.a], ["AGY_CC_CLAUDE_SESSION_ID", saved.b]]) {
+  for (const [k, v] of [["CLAUDE_CODE_SESSION_ID", saved.a], ["CC_AGY_CLAUDE_SESSION_ID", saved.b]]) {
     if (v === undefined) delete process.env[k]; else process.env[k] = v;
   }
 });
@@ -260,7 +260,7 @@ test("session id: Claude Code's variable first, then the hook's", () => {
 test("transcript picking: --source is validated; otherwise only the hook's path, never a guess", () => {
   const cfg = tempDir();
   process.env.CLAUDE_CONFIG_DIR = cfg;
-  delete process.env.AGY_CC_TRANSCRIPT;
+  delete process.env.CC_AGY_TRANSCRIPT;
   const dir = join(cfg, "projects", "some-project");
   mkdirSync(dir, { recursive: true });
   const f1 = join(dir, "old.jsonl");
@@ -274,16 +274,16 @@ test("transcript picking: --source is validated; otherwise only the hook's path,
   assert.match(none.why, /did not report/);
 
   // The hook's path is used as given.
-  process.env.AGY_CC_TRANSCRIPT = f1;
+  process.env.CC_AGY_TRANSCRIPT = f1;
   assert.deepEqual(pickTranscript(), { path: f1, how: "this Claude Code session" });
   // A missing file or a non-.jsonl path gives no transcript instead of a guess.
-  process.env.AGY_CC_TRANSCRIPT = join(dir, "gone.jsonl");
+  process.env.CC_AGY_TRANSCRIPT = join(dir, "gone.jsonl");
   assert.match(pickTranscript().why, /not found at/);
   const txt = join(dir, "notes.txt");
   writeFileSync(txt, "x");
-  process.env.AGY_CC_TRANSCRIPT = txt;
+  process.env.CC_AGY_TRANSCRIPT = txt;
   assert.match(pickTranscript().why, /not a regular \.jsonl file/);
-  delete process.env.AGY_CC_TRANSCRIPT;
+  delete process.env.CC_AGY_TRANSCRIPT;
 
   // --source wins and is fully validated: inside the projects folder, a regular file.
   assert.deepEqual(pickTranscript({ source: f2 }), { path: f2, how: "given with --source" });
@@ -296,9 +296,9 @@ test("transcript picking: --source is validated; otherwise only the hook's path,
   try { symlinkSync(outside, link); madeLink = true; } catch {}
   if (madeLink) {
     assert.throws(() => validateSource(link), /regular file, not a link/);
-    process.env.AGY_CC_TRANSCRIPT = link;
+    process.env.CC_AGY_TRANSCRIPT = link;
     assert.equal(pickTranscript().path, null, "a link from the hook is not followed");
-    delete process.env.AGY_CC_TRANSCRIPT;
+    delete process.env.CC_AGY_TRANSCRIPT;
   }
 
   delete process.env.CLAUDE_CONFIG_DIR;
@@ -307,7 +307,7 @@ test("transcript picking: --source is validated; otherwise only the hook's path,
 test("session-hook replaces its exports and preserves unrelated content", () => {
   const envFile = join(tempDir(), "claude.env");
   const other = "# comment\r\nexport KEEP='one'\r\n\r\nexport OTHER='two'\n";
-  writeFileSync(envFile, other + "export AGY_CC_CLAUDE_SESSION='legacy'\n");
+  writeFileSync(envFile, other + "export CC_AGY_CLAUDE_SESSION_ID='stale'\n");
   for (const id of ["sess-first", "sess-second"]) {
     const r = spawnSync(process.execPath, [SESSION_HOOK], {
       input: JSON.stringify({ session_id: id, transcript_path: "/tmp/a'b.jsonl" }),
@@ -318,13 +318,13 @@ test("session-hook replaces its exports and preserves unrelated content", () => 
     assert.equal(r.stdout + r.stderr, "");
   }
   assert.equal(readFileSync(envFile, "utf8"), other +
-    "export AGY_CC_CLAUDE_SESSION_ID='sess-second'\nexport AGY_CC_TRANSCRIPT='/tmp/a'\"'\"'b.jsonl'\n");
+    "export CC_AGY_CLAUDE_SESSION_ID='sess-second'\nexport CC_AGY_TRANSCRIPT='/tmp/a'\"'\"'b.jsonl'\n");
 });
 
 test("agyVersion and listModels honor sub-second remaining budgets without amplifying to 1000 ms", () => {
   const dir = tempDir();
-  const prevHome = process.env.AGY_CC_HOME;
-  process.env.AGY_CC_HOME = dir;
+  const prevHome = process.env.CC_AGY_HOME;
+  process.env.CC_AGY_HOME = dir;
   const slow = join(dir, "slow-agy.mjs");
   writeFileSync(slow, "setTimeout(() => console.log('1.2.3'), 1500);\n");
   try {
@@ -347,8 +347,8 @@ test("agyVersion and listModels honor sub-second remaining budgets without ampli
     assert.match(mShort.error, /timed out/);
     assert.ok(Date.now() - t1 < 800, "listModels did not amplify timeout to 1000 ms");
   } finally {
-    if (prevHome === undefined) delete process.env.AGY_CC_HOME;
-    else process.env.AGY_CC_HOME = prevHome;
+    if (prevHome === undefined) delete process.env.CC_AGY_HOME;
+    else process.env.CC_AGY_HOME = prevHome;
   }
 });
 
@@ -366,28 +366,28 @@ test("agyVersion reads stdout of a successful call only", () => {
   assert.equal(describeFailure({ status: null, signal: "SIGTERM" }), "killed by SIGTERM");
 });
 
-test("findAgy resolves relative AGY_BIN to an absolute path immediately", () => {
+test("findAgy resolves relative CC_AGY_BIN to an absolute path immediately", () => {
   const dir = tempDir();
   const fake = join(dir, "my-agy.mjs");
   writeFileSync(fake, "console.log('1.5.7');\n");
   const prevCwd = process.cwd();
-  const prevBin = process.env.AGY_BIN;
+  const prevBin = process.env.CC_AGY_BIN;
   try {
     process.chdir(dir);
-    process.env.AGY_BIN = "./my-agy.mjs";
+    process.env.CC_AGY_BIN = "./my-agy.mjs";
     const found = findAgy();
-    assert.ok(isAbsolute(found), "resolved AGY_BIN is absolute");
+    assert.ok(isAbsolute(found), "resolved CC_AGY_BIN is absolute");
     assert.equal(found, resolve(dir, "my-agy.mjs"));
   } finally {
     process.chdir(prevCwd);
-    if (prevBin === undefined) delete process.env.AGY_BIN;
-    else process.env.AGY_BIN = prevBin;
+    if (prevBin === undefined) delete process.env.CC_AGY_BIN;
+    else process.env.CC_AGY_BIN = prevBin;
   }
 });
 
 test("reserveJobId exclusively creates unique job directories and retries on collision", () => {
-  const prevHome = process.env.AGY_CC_HOME;
-  process.env.AGY_CC_HOME = tempDir();
+  const prevHome = process.env.CC_AGY_HOME;
+  process.env.CC_AGY_HOME = tempDir();
   const root = tempDir();
   const origRandom = Math.random;
   try {
@@ -401,7 +401,7 @@ test("reserveJobId exclusively creates unique job directories and retries on col
     assert.ok(existsSync(jobPaths(root, id2).dir));
   } finally {
     Math.random = origRandom;
-    if (prevHome === undefined) delete process.env.AGY_CC_HOME;
-    else process.env.AGY_CC_HOME = prevHome;
+    if (prevHome === undefined) delete process.env.CC_AGY_HOME;
+    else process.env.CC_AGY_HOME = prevHome;
   }
 });

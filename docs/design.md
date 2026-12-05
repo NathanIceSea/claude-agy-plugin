@@ -1,8 +1,8 @@
-# agy-cc: design notes
+# cc-agy: design notes
 
 ## Goals
 
-agy-cc lets Claude Code use Google's agy CLI as a second model. It serves two needs:
+cc-agy lets Claude Code use Google's agy CLI as a second model. It serves two needs:
 
 - **A second perspective:** a model from another vendor writes an independent plan, reviews a change or researches a question, and the user decides between the two opinions.
 - **Sharing the work:** Claude delegates a concrete change to agy, or hands a whole piece of work over to an interactive agy conversation.

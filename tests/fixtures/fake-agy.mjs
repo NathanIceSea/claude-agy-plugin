@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// A stand-in for the agy CLI used by the test suite (AGY_BIN may point at a .mjs file).
+// A stand-in for the agy CLI used by the test suite (CC_AGY_BIN may point at a .mjs file).
 // It records every invocation to $FAKE_AGY_LOG (one JSON object per line), maintains a
 // lightweight fake conversation store in $FAKE_AGY_CONVS, and answers according to
 // $FAKE_AGY_SCENARIO:
@@ -12,8 +12,8 @@
 //   timeout           exits with code 3 after emitting partial text + result
 //   timeout-no-result exits with code 3 after emitting streamed text_delta and NO result event
 //   epipe             exits immediately with code 1 without reading stdin
-//   probe-ok          runs run_command with output AGY_SANDBOX_OK
-//   probe-fake        replies AGY_SANDBOX_OK without running run_command
+//   probe-ok          runs run_command with output CC_AGY_SANDBOX_OK
+//   probe-fake        replies CC_AGY_SANDBOX_OK without running run_command
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -166,7 +166,7 @@ if (convsPath && scenario !== "startup-error") {
 emit({ event: "init", conversation_id: conv, init: { ...(process.env.FAKE_AGY_REPORTED_MODEL || get("--model") ? { model: process.env.FAKE_AGY_REPORTED_MODEL || get("--model") } : {}), cwd: process.cwd(), tools: [], permission_mode: settings?.toolPermission || "request-review" } });
 
 if (scenario === "probe-ok") {
-  emit({ event: "step_update", step_update: { conversation_id: conv, step_index: 1, state: "DONE", step_type: "tool", tool_info: { name: "run_command", output: "AGY_SANDBOX_OK\n" } } });
+  emit({ event: "step_update", step_update: { conversation_id: conv, step_index: 1, state: "DONE", step_type: "tool", tool_info: { name: "run_command", output: "CC_AGY_SANDBOX_OK\n" } } });
 } else {
   emit({ event: "step_update", step_update: { conversation_id: conv, step_index: 1, state: "DONE", step_type: "tool", tool_info: { name: "read_file", parameters: { Path: "x" } } } });
 }
@@ -211,7 +211,7 @@ const finish = () => {
     emit({ event: "step_update", step_update: { conversation_id: conv, step_index: 2, state: "ACTIVE", step_type: "agent_response", text_delta: "PARTIAL_STREAM" } });
     process.exit(3);
   } else if (scenario === "probe-ok" || scenario === "probe-fake") {
-    result({ response: "AGY_SANDBOX_OK" });
+    result({ response: "CC_AGY_SANDBOX_OK" });
   } else {
     result({ response: "FAKE_ANSWER" });
   }
